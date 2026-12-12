@@ -1,0 +1,2 @@
+"NSLocalNetworkUsageDescription" = "P5M 需要通过局域网查找和唤醒 PlayStation 主机，并从主机串流游戏。";
+"NSMicrophoneUsageDescription" = "仅当你在远程游玩时取消麦克风静音，P5M 才会使用麦克风。";
