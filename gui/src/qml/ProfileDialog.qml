@@ -23,15 +23,15 @@ DialogView {
         else if(profileName.visible)
             profileName.text.trim();
         else
-            !(profileComboBox.model[profileComboBox.currentIndex] == "default" && Chiaki.settings.currentProfile == "") && profileComboBox.model[profileComboBox.currentIndex] != Chiaki.settings.currentProfile
+            !(profileComboBox.selectedProfile == "default" && Chiaki.settings.currentProfile == "") && profileComboBox.selectedProfile != Chiaki.settings.currentProfile
     }
     onAccepted: {
         if(deleteBox.visible && deleteBox.checked)
-            Chiaki.settings.deleteProfile(profileComboBox.model[profileComboBox.currentIndex])
+            Chiaki.settings.deleteProfile(profileComboBox.selectedProfile)
         else if(profileName.visible)
             Chiaki.settings.currentProfile = profileName.text.trim()
         else
-            Chiaki.settings.currentProfile = profileComboBox.model[profileComboBox.currentIndex] == "default" ? "" : profileComboBox.model[profileComboBox.currentIndex]
+            Chiaki.settings.currentProfile = profileComboBox.selectedProfile == "default" ? "" : profileComboBox.selectedProfile
         stack.pop()
         
     }
@@ -56,31 +56,35 @@ DialogView {
                 id: profileComboBox
                 Layout.preferredWidth: 400
                 firstInFocusChain: true
-                model: Chiaki.settings.profiles
-                currentIndex: Math.max(0, model.indexOf(Chiaki.settings.currentProfile))
-                lastInFocusChain: model[currentIndex] == "default" || model[currentIndex] == Chiaki.settings.currentProfile
+                readonly property var profiles: Chiaki.settings.profiles
+                readonly property string selectedProfile: profiles[currentIndex] ?? ""
+                readonly property bool creating: currentIndex >= 0 && currentIndex === profiles.length - 1
+                model: profiles.map((name, index) => index === 0 ? qsTr("Default")
+                    : index === profiles.length - 1 ? qsTr("Create Profile") : name)
+                currentIndex: Math.max(0, profiles.indexOf(Chiaki.settings.currentProfile))
+                lastInFocusChain: currentIndex === 0 || selectedProfile == Chiaki.settings.currentProfile
             }
 
             Label {
                 text: qsTr("New Profile Name")
-                visible: profileComboBox.currentIndex == profileComboBox.model.indexOf("create new profile")
+                visible: profileComboBox.creating
             }
 
             C.TextField {
                 id: profileName
-                visible: profileComboBox.currentIndex == profileComboBox.model.indexOf("create new profile")
+                visible: profileComboBox.creating
                 Layout.preferredWidth: 400
                 lastInFocusChain: true
             }
 
             Label {
                 text: qsTr("Delete selected profile")
-                visible: profileComboBox.model[profileComboBox.currentIndex] != "default" && profileComboBox.model[profileComboBox.currentIndex] != "create new profile" && profileComboBox.model[profileComboBox.currentIndex] != Chiaki.settings.currentProfile
+                visible: profileComboBox.currentIndex > 0 && !profileComboBox.creating && profileComboBox.selectedProfile != Chiaki.settings.currentProfile
             }
 
             C.CheckBox {
                 id: deleteBox
-                visible: profileComboBox.model[profileComboBox.currentIndex] != "default" && profileComboBox.model[profileComboBox.currentIndex] != "create new profile" && profileComboBox.model[profileComboBox.currentIndex] != Chiaki.settings.currentProfile
+                visible: profileComboBox.currentIndex > 0 && !profileComboBox.creating && profileComboBox.selectedProfile != Chiaki.settings.currentProfile
                 lastInFocusChain: true
             }
         }

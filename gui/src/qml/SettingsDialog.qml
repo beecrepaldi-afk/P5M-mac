@@ -852,13 +852,15 @@ DialogView {
                         C.ComboBox {
                             id: hwDecoderCombo
                             Layout.preferredWidth: 220
-                            model: Chiaki.settings.availableDecoders
-                            currentIndex: Math.max(0, model.indexOf(Chiaki.settings.decoder))
+                            readonly property var decoders: Chiaki.settings.availableDecoders
+                            model: decoders.map(name => name === "auto" ? qsTr("Auto")
+                                : name === "none" ? qsTr("None") : name)
+                            currentIndex: Math.max(0, decoders.indexOf(Chiaki.settings.decoder))
                             KeyNavigation.priority: KeyNavigation.BeforeItem
                             KeyNavigation.up: hwDecoderCombo
                             KeyNavigation.right: zeroCopyCheck
                             KeyNavigation.down: windowTypeCombo
-                            onActivated: (index) => Chiaki.settings.decoder = index ? model[index] : ""
+                            onActivated: (index) => Chiaki.settings.decoder = index ? decoders[index] : ""
                         }
 
                         Label {
@@ -1187,6 +1189,9 @@ DialogView {
                     }
                     GridLayout {
                         id: streamGrid
+                        // Leave room for the row label, both gaps and the scrollbar.
+                        readonly property int optionWidth: Math.max(280, Math.min(400,
+                            Math.floor((streamFlick.width - 2 * columnSpacing - 120) / 2)))
                         anchors {
                             top: parent.top
                             horizontalCenter: parent.horizontalCenter
@@ -1203,7 +1208,7 @@ DialogView {
 
                     C.ComboBox {
                         id: consoleSelection
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         Layout.alignment: Qt.AlignLeft
                         model: [qsTr("PS4"), qsTr("PS5")]
                         currentIndex: selectedConsole
@@ -1227,27 +1232,27 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("")
+                        text: ""
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("")
+                        text: ""
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("")
+                        text: ""
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("")
+                        text: ""
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("")
+                        text: ""
                     }
 
                     Label {
@@ -1267,7 +1272,7 @@ DialogView {
 
                     C.ComboBox {
                         id: resolutionLocalPS4
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         model: [qsTr("360p"), qsTr("540p"), qsTr("720p (Default)"), qsTr("1080p (PS5 and PS4 Pro)")]
                         currentIndex: Chiaki.settings.resolutionLocalPS4 - 1
                         onActivated: (index) => {
@@ -1288,7 +1293,7 @@ DialogView {
 
                     C.ComboBox {
                         id: resolutionRemotePS4
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         model: [qsTr("360p"), qsTr("540p"), qsTr("720p (Default)"), qsTr("1080p (PS5 and PS4 Pro)")]
                         currentIndex: Chiaki.settings.resolutionRemotePS4 - 1
                         onActivated: (index) => {
@@ -1309,7 +1314,7 @@ DialogView {
 
                     C.ComboBox {
                         id: resolutionLocalPS5
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         model: [qsTr("360p"), qsTr("540p"), qsTr("720p"), qsTr("1080p (Default)")]
                         currentIndex: Chiaki.settings.resolutionLocalPS5 - 1
                         onActivated: (index) => {
@@ -1330,7 +1335,7 @@ DialogView {
 
                     C.ComboBox {
                         id: resolutionRemotePS5
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         model: [qsTr("360p"), qsTr("540p"), qsTr("720p"), qsTr("1080p (Default)")]
                         currentIndex: Chiaki.settings.resolutionRemotePS5 - 1
                         onActivated: (index) => {
@@ -1356,7 +1361,7 @@ DialogView {
 
                     C.ComboBox {
                         id: fpsLocalPS4
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
                         currentIndex: (Chiaki.settings.fpsLocalPS4 / 30) - 1
                         onActivated: (index) => Chiaki.settings.fpsLocalPS4 = (index + 1) * 30
@@ -1374,7 +1379,7 @@ DialogView {
 
                     C.ComboBox {
                         id: fpsRemotePS4
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
                         currentIndex: (Chiaki.settings.fpsRemotePS4 / 30) - 1
                         onActivated: (index) => Chiaki.settings.fpsRemotePS4 = (index + 1) * 30
@@ -1392,7 +1397,7 @@ DialogView {
 
                     C.ComboBox {
                         id: fpsLocalPS5
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
                         currentIndex: (Chiaki.settings.fpsLocalPS5 / 30) - 1
                         onActivated: (index) => Chiaki.settings.fpsLocalPS5 = (index + 1) * 30
@@ -1410,7 +1415,7 @@ DialogView {
 
                     C.ComboBox {
                         id: fpsRemotePS5
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         model: [qsTr("30 fps"), qsTr("60 fps (Default)")]
                         currentIndex: (Chiaki.settings.fpsRemotePS5 / 30) - 1
                         onActivated: (index) => Chiaki.settings.fpsRemotePS5 = (index + 1) * 30
@@ -1444,7 +1449,7 @@ DialogView {
                             }
                             return rate;
                         }
-                        Layout.preferredWidth: 200
+                        Layout.preferredWidth: streamGrid.optionWidth - 200
                         from: 2
                         to: 100
                         stepSize: 1
@@ -1476,7 +1481,7 @@ DialogView {
                             }
                             return rate;
                         }
-                        Layout.preferredWidth: 200
+                        Layout.preferredWidth: streamGrid.optionWidth - 200
                         from: 2
                         to: 100
                         stepSize: 1
@@ -1510,7 +1515,7 @@ DialogView {
                             }
                             return rate;
                         }
-                        Layout.preferredWidth: 200
+                        Layout.preferredWidth: streamGrid.optionWidth - 200
                         from: 2
                         to: 100
                         stepSize: 1
@@ -1543,7 +1548,7 @@ DialogView {
                             }
                             return rate;
                         }
-                        Layout.preferredWidth: 200
+                        Layout.preferredWidth: streamGrid.optionWidth - 200
                         from: 2
                         to: 100
                         stepSize: 1
@@ -1572,7 +1577,7 @@ DialogView {
 
                     C.ComboBox {
                         id: codecLocalPS5
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: streamGrid.optionWidth
                         property bool openGlBackend: Chiaki.settings.rendererBackend === 1
 						model: openGlBackend ? [qsTr("H264"), qsTr("H265 (Default)")] : [qsTr("H264"), qsTr("H265 (Default)"), qsTr("H265 HDR")]
                         currentIndex: Chiaki.settings.codecLocalPS5
@@ -1598,7 +1603,7 @@ DialogView {
 
                         C.ComboBox {
                             id: codecRemotePS5
-                            Layout.preferredWidth: 400
+                            Layout.preferredWidth: streamGrid.optionWidth
                         property bool openGlBackend: Chiaki.settings.rendererBackend === 1
                         model: openGlBackend ? [qsTr("H264"), qsTr("H265 (Default)")] : [qsTr("H264"), qsTr("H265 (Default)"), qsTr("H265 HDR")]
                             currentIndex: Chiaki.settings.codecRemotePS5
@@ -2021,7 +2026,7 @@ DialogView {
                             clip: true
                             model: Chiaki.settings.registeredHosts
                             delegate: ItemDelegate {
-                                text: "%1 (%2, %3)".arg(Chiaki.settings.streamerMode ? "hidden" : modelData.mac).arg(modelData.ps5 ? "PS5" : "PS4").arg(modelData.name)
+                                text: "%1 (%2, %3)".arg(Chiaki.settings.streamerMode ? qsTr("hidden") : modelData.mac).arg(modelData.ps5 ? "PS5" : "PS4").arg(modelData.name)
                                 height: 80
                                 width: parent ? parent.width : 0
                                 leftPadding: autoConnectButton.width + 40
@@ -2213,7 +2218,7 @@ DialogView {
                             }
                             model: Chiaki.hiddenHosts
                             delegate: ItemDelegate {
-                                text: "%1 (%2)".arg(Chiaki.settings.streamerMode ? "hidden" : modelData.mac).arg(modelData.name)
+                                text: "%1 (%2)".arg(Chiaki.settings.streamerMode ? qsTr("hidden") : modelData.mac).arg(modelData.name)
                                 height: 80
                                 width: parent ? parent.width : 0
 
@@ -3221,7 +3226,7 @@ DialogView {
                     Layout.preferredWidth: 400
                     verticalAlignment: Text.AlignTop
                     wrapMode: Text.Wrap
-                    text: "<h1>chiaki-ng</h1> by Street Pea, version %1
+                    text: qsTr("<h1>chiaki-ng</h1> by Street Pea, version %1
                         <h2>Fork of Chiaki</h2> by Florian Markl at version 2.1.1
 
                         <p>This program is free software: you can redistribute it and/or modify
@@ -3231,7 +3236,7 @@ DialogView {
                         <p>This program is distributed in the hope that it will be useful,
                         but WITHOUT ANY WARRANTY; without even the implied warranty of
                         MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-                        GNU General Public License for more details.</p>".arg(Qt.application.version)
+                        GNU General Public License for more details.</p>").arg(Qt.application.version)
                 }
             }
         }
