@@ -23,6 +23,8 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
 #include <QStyleHints>
 #include <QtTypes>
 #ifdef Q_OS_MACOS
+#include <QLocale>
+#include <QTranslator>
 #include "macControllerGestures.h"
 #include "macStreamActivity.h"
 #include "macSettingsMigration.h"
@@ -139,6 +141,21 @@ int real_main(int argc, char *argv[])
 	QApplication app(argc, argv);
 
 #ifdef Q_OS_MACOS
+	QTranslator translator;
+	const auto languages = QLocale::system().uiLanguages();
+	for(const auto &tag : languages)
+	{
+		const QLocale locale(tag);
+		if(locale.language() == QLocale::English)
+			break;
+		if(locale.language() == QLocale::Chinese && locale.script() == QLocale::SimplifiedHanScript)
+		{
+			if(translator.load(QStringLiteral(":/i18n/p5m_zh_CN.qm")))
+				app.installTranslator(&translator);
+			break;
+		}
+	}
+
 	migrateMacSettings();
 	// macOS only puts text fields in the focus chain by default, so dialogs
 	// opened with nothing focused and the D-pad could not reach buttons,

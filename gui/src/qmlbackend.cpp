@@ -2910,7 +2910,7 @@ void QmlBackend::explainLastSession()
         auto *self = owner->data();
         self->system_explanation_busy = false;
         self->system_session_explanation = status == 0 ? QString::fromUtf8(text)
-            : self->tr("Local explanation unavailable: %1\nThe measured summary above is still available.").arg(QString::fromUtf8(text));
+            : QmlBackend::tr("Local explanation unavailable: %1\nThe measured summary above is still available.").arg(QString::fromUtf8(text));
         emit self->systemIntegrationChanged();
     }, weak);
 #endif
