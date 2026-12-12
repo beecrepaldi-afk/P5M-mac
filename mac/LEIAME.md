@@ -9,8 +9,14 @@ MacBook Air M5 (painel de 60 Hz, sem ProMotion) com o DualSense no cabo.
 ./mac/compilar.sh
 ```
 
-As dependências vêm do Homebrew: Qt 6, FFmpeg, SDL2, OpenSSL 3, protobuf 29 e
-Ninja. O app sai em `build-mac/gui/chiaki.app`.
+As dependências do Homebrew incluem Qt 6 com LinguistTools, FFmpeg, SDL2,
+OpenSSL 3, protobuf 29 e Ninja. O app sai em `build-mac/gui/chiaki.app`.
+
+O P5M usa a ordem de preferência de idiomas do macOS para escolher entre
+chinês simplificado e inglês ao iniciar. Para atualizar o catálogo após
+alterar textos da interface, execute `cmake --build build-mac --target
+update_translations` e edite `gui/i18n/p5m_zh_CN.ts` no Qt Linguist.
+A compilação incorpora a tradução ao aplicativo.
 
 ## Trazer o registro do PS5 do Quest
 
