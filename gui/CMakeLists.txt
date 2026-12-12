@@ -107,6 +107,28 @@ add_executable(chiaki WIN32
 target_include_directories(chiaki PRIVATE include)
 
 if(APPLE)
+    find_package(Qt6 REQUIRED COMPONENTS LinguistTools)
+    set(p5m_ts "${CMAKE_CURRENT_SOURCE_DIR}/i18n/p5m_zh_CN.ts")
+    set(p5m_translation_options "")
+    if(Qt6_VERSION VERSION_GREATER_EQUAL "6.7")
+        list(APPEND p5m_translation_options SOURCE_TARGETS chiaki)
+    endif()
+    if(Qt6_VERSION VERSION_GREATER_EQUAL "6.9")
+        set_source_files_properties("${p5m_ts}" PROPERTIES QT_I18N_TRANSLATED_LANGUAGES zh_CN)
+        list(APPEND p5m_translation_options MERGE_QT_TRANSLATIONS QT_TRANSLATION_CATALOGS qtbase qtdeclarative)
+    endif()
+    file(GLOB_RECURSE p5m_qml CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/qml/*.qml")
+    qt_add_translations(chiaki
+        TS_FILES "${p5m_ts}"
+        SOURCES ${p5m_qml}
+        RESOURCE_PREFIX "/i18n"
+        LUPDATE_OPTIONS -locations none -no-obsolete -source-language en
+        ${p5m_translation_options}
+    )
+    set(p5m_info_strings "i18n/zh-Hans.lproj/InfoPlist.strings")
+    set_source_files_properties("${p5m_info_strings}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/zh-Hans.lproj")
+    target_sources(chiaki PRIVATE "${p5m_info_strings}")
+
     find_program(P5M_XCRUN xcrun REQUIRED)
     execute_process(COMMAND "${P5M_XCRUN}" --sdk macosx --show-sdk-path
         OUTPUT_VARIABLE P5M_MAC_SDK OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
