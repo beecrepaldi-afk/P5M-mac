@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <streamsession.h>
+#include "macAudioReserve.h"
 #include <cmath>
 #include <settings.h>
 #include <controllermanager.h>
@@ -10,6 +11,7 @@
 #include <chiaki/remote/holepunch.h>
 #include <chiaki/session.h>
 #include <chiaki/time.h>
+#include <string>
 #include "../../lib/src/utils.h"
 
 #include <QKeyEvent>
@@ -61,6 +63,21 @@
 #endif
 // Highest bitrate the learning will ask the PS5 for (kbps).
 static constexpr unsigned LEARN_MAX_KBPS = 100000;
+
+static FILE *p5m_dump_video = nullptr, *p5m_dump_times = nullptr;
+static bool p5m_dumping_video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
+{
+	if(p5m_dump_video)
+	{
+		fwrite(buf, 1, buf_size, p5m_dump_video);
+		fflush(p5m_dump_video);
+	}
+	if(p5m_dump_times)
+		fprintf(p5m_dump_times, "%.6f,%zu,%d,%d\n", chiaki_time_now_monotonic_us() / 1e6, buf_size, (int)frames_lost, frame_recovered ? 1 : 0);
+	if(p5m_dump_times)
+		fflush(p5m_dump_times);
+	return chiaki_ffmpeg_decoder_video_sample_cb(buf, buf_size, frames_lost, frame_recovered, user);
+}
 
 #if CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
 class SdeckHapticsWorker : public QObject
@@ -329,6 +346,7 @@ StreamSessionConnectInfo::StreamSessionConnectInfo(
 	this->port_guess_count = settings->GetPortGuessCount();
 	this->port_guess_socket_count = settings->GetPortGuessSocketCount();
 	this->packet_loss_max = settings->GetPacketLossReportedMax();
+	this->bitrate_auto_mode = settings->GetBitrateAutoMode();
 	this->audio_video_disabled = settings->GetAudioVideoDisabled();
 	// P5M: the PS5's own vibration setting is the one control; a second
 	// scale here only doubled it (and a stale value silently weakened it).
@@ -509,9 +527,17 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 			learn_key = QStringLiteral("learn/%1-%2").arg(local ? QStringLiteral("local") : QStringLiteral("remote"), net.replace(QLatin1Char(':'), QLatin1Char('-')));
 			QSettings learn;
 			learn_cap_kbps = learn.value(learn_key + QStringLiteral("/bad_kbps"), 0).toUInt();
+			// Same modes as the Quest: off keeps the setting; only lowers
+			// treats it as the ceiling; up and down starts there.
+			learn_bitrate = connect_info.bitrate_auto_mode != 0;
+			learn_ceiling_kbps = connect_info.bitrate_auto_mode == 1 ? chiaki_connect_info.video_profile.bitrate : 0;
 			const unsigned learned = learn.value(learn_key + QStringLiteral("/bitrate_kbps"), 0).toUInt();
-			if(learned)
-				chiaki_connect_info.video_profile.bitrate = std::min(learned, LEARN_MAX_KBPS);
+			// A bitrate chosen above the learning ceiling (150-250 Mbps) is
+			// kept unless this network already lost packets at or below it.
+			const unsigned chosen = chiaki_connect_info.video_profile.bitrate;
+			const bool high_choice = chosen > LEARN_MAX_KBPS && !(learn_cap_kbps && learn_cap_kbps <= chosen);
+			if(learned && learn_bitrate && !high_choice)
+				chiaki_connect_info.video_profile.bitrate = std::min(learned, learn_ceiling_kbps ? learn_ceiling_kbps : LEARN_MAX_KBPS);
 			learn_used_kbps = chiaki_connect_info.video_profile.bitrate;
 			const double queue = learn.value(learn_key + QStringLiteral("/audio_queue_ms"), 0).toDouble();
 			if(queue > 0)
@@ -519,6 +545,17 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 		}
 	}
 #endif
+	requested_kbps = chiaki_connect_info.video_profile.bitrate;
+	// P5M experiment: P5M_STREAM_SIZE=WxH asks the console for another size.
+	if(const char *size = getenv("P5M_STREAM_SIZE"))
+	{
+		unsigned w = 0, h = 0;
+		if(sscanf(size, "%ux%u", &w, &h) == 2 && w && h)
+		{
+			chiaki_connect_info.video_profile.width = w;
+			chiaki_connect_info.video_profile.height = h;
+		}
+	}
 	chiaki_connect_info.video_profile_auto_downgrade = true;
 	chiaki_connect_info.enable_keyboard = false;
 	chiaki_connect_info.enable_idr_on_fec_failure = connect_info.enable_idr_on_fec_failure;
@@ -634,7 +671,23 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	else
 	{
 #endif
-		chiaki_session_set_video_sample_cb(&session, chiaki_ffmpeg_decoder_video_sample_cb, ffmpeg_decoder);
+	{
+		// P5M bench: P5M_DUMP_VIDEO=/path/name writes the raw stream to
+		// name.hevc/.h264 and the arrival time of every frame to name.csv,
+		// for tools/bench (p5m-bench --trace, p5m-fglab).
+		const char *dump = getenv("P5M_DUMP_VIDEO");
+		if(dump && *dump)
+		{
+			const bool hevc = connect_info.video_profile.codec != CHIAKI_CODEC_H264;
+			const std::string base(dump);
+			p5m_dump_video = fopen((base + (hevc ? ".hevc" : ".h264")).c_str(), "wb");
+			p5m_dump_times = fopen((base + ".csv").c_str(), "w");
+			if(p5m_dump_times)
+				fprintf(p5m_dump_times, "arrival,size,lost,recovered\n");
+			CHIAKI_LOGI(log.GetChiakiLog(), "P5M: recording the video stream to %s", dump);
+		}
+	}
+		chiaki_session_set_video_sample_cb(&session, p5m_dump_video ? p5m_dumping_video_sample_cb : chiaki_ffmpeg_decoder_video_sample_cb, ffmpeg_decoder);
 #if CHIAKI_LIB_ENABLE_PI_DECODER
 	}
 #endif
@@ -755,8 +808,9 @@ void StreamSession::LearnFromSession()
 	const double minutes = learn_timer.elapsed() / 60000.0;
 	QSettings learn;
 	learn.setValue(learn_key + QStringLiteral("/audio_queue_ms"), audio_target_ms.load());
-	if(minutes < 1.0)
-		return; // too short to judge the bitrate
+	if(minutes < 1.0 || !learn_bitrate)
+		return; // too short to judge the bitrate, or automatic bitrate off
+	const unsigned top_kbps = learn_ceiling_kbps ? std::min(learn_ceiling_kbps, LEARN_MAX_KBPS) : LEARN_MAX_KBPS;
 	const uint64_t rx = session.stream_connection.congestion_control.total_received;
 	const uint64_t lost = session.stream_connection.congestion_control.total_lost;
 	const double loss = rx + lost ? double(lost) / double(rx + lost) : 0.0;
@@ -768,16 +822,30 @@ void StreamSession::LearnFromSession()
 	int clean_at_top = learn.value(learn_key + QStringLiteral("/clean_at_top"), 0).toInt();
 	unsigned next = learn_used_kbps;
 	const char *what = "kept";
-	if(loss > 0.01 || lost_per_min > 3)
+	// The console sends what the game needs, up to the bitrate asked: a
+	// still menu uses 1 Mbit/s of 100. A session only says something about
+	// the network at the rates it really reached.
+	const unsigned peak_kbps = unsigned(session.stream_connection.p5m_received_peak_mbps * 1000.0);
+	const bool reached = peak_kbps >= learn_used_kbps * 6 / 10;
+	if((loss > 0.01 || lost_per_min > 3) && !reached && peak_kbps > 0)
+	{
+		what = "kept (losses at a low rate, not the bitrate's fault)";
+	}
+	else if(loss > 0.01 || lost_per_min > 3)
 	{
 		bad = bad ? std::min(bad, learn_used_kbps) : learn_used_kbps;
-		next = std::max(8000u, unsigned(learn_used_kbps * 0.85));
+		// Step under the rate that failed, not only under the one asked.
+		next = std::max(8000u, std::min(unsigned(learn_used_kbps * 0.85), peak_kbps ? unsigned(peak_kbps * 0.95) : ~0u));
 		clean_at_top = 0;
 		what = "lowered";
 	}
+	else if(loss < 0.002 && lost_per_min < 0.5 && !reached && peak_kbps > 0)
+	{
+		what = "kept (clean, but the stream never came near the bitrate)";
+	}
 	else if(loss < 0.002 && lost_per_min < 0.5)
 	{
-		unsigned up = std::min(LEARN_MAX_KBPS, unsigned(learn_used_kbps * 1.2));
+		unsigned up = std::min(top_kbps, unsigned(learn_used_kbps * 1.2));
 		if(bad)
 		{
 			up = std::min(up, learn_used_kbps + (bad > learn_used_kbps ? (bad - learn_used_kbps) / 2 : 0));
@@ -789,7 +857,7 @@ void StreamSession::LearnFromSession()
 				{
 					bad = 0;
 					clean_at_top = 0;
-					up = std::min(LEARN_MAX_KBPS, unsigned(learn_used_kbps * 1.1));
+					up = std::min(top_kbps, unsigned(learn_used_kbps * 1.1));
 				}
 				else
 					up = learn_used_kbps;
@@ -806,8 +874,8 @@ void StreamSession::LearnFromSession()
 	learn.setValue(learn_key + QStringLiteral("/bad_kbps"), bad);
 	learn.setValue(learn_key + QStringLiteral("/clean_at_top"), clean_at_top);
 	learn.setValue(learn_key + QStringLiteral("/sessions"), learn.value(learn_key + QStringLiteral("/sessions"), 0).toInt() + 1);
-	CHIAKI_LOGI(log.GetChiakiLog(), "[learn] %.1f min, packet loss %.2f%%, %.1f frames lost/min: next bitrate %s %u -> %u kbps (lost packets at %u, 0 = not yet), sound queue %.1f ms",
-		minutes, loss * 100.0, lost_per_min, what, learn_used_kbps, next, bad, audio_target_ms.load());
+	CHIAKI_LOGI(log.GetChiakiLog(), "[learn] %.1f min, packet loss %.2f%%, %.1f frames lost/min, peak received %u kbps: next bitrate %s %u -> %u kbps (lost packets at %u, 0 = not yet), sound queue %.1f ms",
+		minutes, loss * 100.0, lost_per_min, peak_kbps, what, learn_used_kbps, next, bad, audio_target_ms.load());
 }
 
 StreamSession::~StreamSession()
@@ -1087,8 +1155,8 @@ void StreamSession::HandleMouseMoveEvent(QMouseEvent *event, qreal width, qreal 
 	// left button with move => touchpad gesture, otherwise ignore
 	if (event->buttons() == Qt::LeftButton)
 	{
-		float x = std::clamp(0.0, event->scenePosition().x(), width);
-		float y = std::clamp(0.0, event->scenePosition().y(), height);
+		float x = std::clamp(event->scenePosition().x(), 0.0, width);
+		float y = std::clamp(event->scenePosition().y(), 0.0, height);
 		float psx = x * (PS_TOUCHPAD_MAX_X / width);
 		float psy = y * (PS_TOUCHPAD_MAX_Y / height);
 		// if touch id is set, move, otherwise start
@@ -1098,6 +1166,37 @@ void StreamSession::HandleMouseMoveEvent(QMouseEvent *event, qreal width, qreal 
 			mouse_touch_id=chiaki_controller_state_start_touch(&keyboard_state, (uint16_t)psx, (uint16_t)psy);	
 	}
 	SendFeedbackState();
+}
+
+void StreamSession::SetStreamWindowVisible(bool visible)
+{
+	// P5M: what the Quest does when the headset comes off. Nobody can see the
+	// picture, so the console stops encoding and sending it (PAUSEMODE VIDEO);
+	// the session, the sound and the controller stay up, and coming back is a
+	// key frame away, with no reconnection. The pause waits a moment so that a
+	// quick Cmd+Tab or a window passing over does not pause and resume.
+	// P5M_NO_HIDDEN_PAUSE=1 turns it off.
+	static const bool disabled = qEnvironmentVariableIntValue("P5M_NO_HIDDEN_PAUSE") != 0;
+	if(disabled)
+		return;
+	if(!p5m_hidden_pause_timer)
+	{
+		p5m_hidden_pause_timer = new QTimer(this);
+		p5m_hidden_pause_timer->setSingleShot(true);
+		p5m_hidden_pause_timer->setInterval(qEnvironmentVariableIsSet("P5M_HIDDEN_PAUSE_MS")
+			? qEnvironmentVariableIntValue("P5M_HIDDEN_PAUSE_MS") : 1500);
+		connect(p5m_hidden_pause_timer, &QTimer::timeout, this, [this]() {
+			chiaki_stream_connection_set_video_paused(&session.stream_connection, true);
+		});
+	}
+	if(visible)
+	{
+		p5m_hidden_pause_timer->stop();
+		if(session.stream_connection.p5m_video_paused)
+			chiaki_stream_connection_set_video_paused(&session.stream_connection, false);
+	}
+	else if(!p5m_hidden_pause_timer->isActive() && !session.stream_connection.p5m_video_paused)
+		p5m_hidden_pause_timer->start();
 }
 
 void StreamSession::HandleKeyboardEvent(QKeyEvent *event)
@@ -1122,29 +1221,44 @@ void StreamSession::HandleKeyboardEvent(QKeyEvent *event)
 			keyboard_state.r2_state = press_event ? 0xff : 0;
 			break;
 		case static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_Y_UP):
-			keyboard_state.right_y = press_event ? -0x7fff : 0;
-			break;
 		case static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_Y_DOWN):
-			keyboard_state.right_y = press_event ? 0x7fff : 0;
-			break;
 		case static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_X_UP):
-			keyboard_state.right_x = press_event ? 0x7fff : 0;
-			break;
 		case static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_X_DOWN):
-			keyboard_state.right_x = press_event ? -0x7fff : 0;
-			break;
 		case static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_Y_UP):
-			keyboard_state.left_y = press_event ? -0x7fff : 0;
-			break;
 		case static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_Y_DOWN):
-			keyboard_state.left_y = press_event ? 0x7fff : 0;
-			break;
 		case static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_X_UP):
-			keyboard_state.left_x = press_event ? 0x7fff : 0;
-			break;
 		case static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_X_DOWN):
-			keyboard_state.left_x = press_event ? -0x7fff : 0;
+		{
+			// P5M: each axis remembers which of its two keys are held. Letting
+			// go of one key while the opposite one is still down keeps the
+			// stick there (upstream set it to the centre: A held, D tapped,
+			// D released = the character stopped). Both held: the last wins.
+			struct Axis { int neg, pos; int16_t ChiakiControllerState::*value; int16_t neg_value, pos_value; };
+			static const Axis axes[] = {
+				{ static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_Y_UP), static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_Y_DOWN), &ChiakiControllerState::right_y, -0x7fff, 0x7fff },
+				{ static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_X_DOWN), static_cast<int>(ControllerButtonExt::ANALOG_STICK_RIGHT_X_UP), &ChiakiControllerState::right_x, -0x7fff, 0x7fff },
+				{ static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_Y_UP), static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_Y_DOWN), &ChiakiControllerState::left_y, -0x7fff, 0x7fff },
+				{ static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_X_DOWN), static_cast<int>(ControllerButtonExt::ANALOG_STICK_LEFT_X_UP), &ChiakiControllerState::left_x, -0x7fff, 0x7fff },
+			};
+			for(int i = 0; i < 4; i++)
+			{
+				const Axis &a = axes[i];
+				if(button != a.neg && button != a.pos)
+					continue;
+				const uint8_t bit = button == a.neg ? 1 : 2;
+				if(press_event)
+				{
+					keyboard_axis_held[i] |= bit;
+					keyboard_state.*a.value = button == a.neg ? a.neg_value : a.pos_value;
+				}
+				else
+				{
+					keyboard_axis_held[i] &= ~bit;
+					keyboard_state.*a.value = keyboard_axis_held[i] & 1 ? a.neg_value : keyboard_axis_held[i] & 2 ? a.pos_value : 0;
+				}
+			}
 			break;
+		}
 		default:
 			if(press_event)
 				keyboard_state.buttons |= button;
@@ -1174,8 +1288,8 @@ void StreamSession::HandleTouchEvent(QTouchEvent *event, qreal width, qreal heig
 			case QEventPoint::State::Pressed:
 			case QEventPoint::State::Updated:
 			{
-				float norm_x = std::clamp(0.0, touchPoint.scenePosition().x() / width, 1.0);
-				float norm_y = std::clamp(0.0, touchPoint.scenePosition().y() / height, 1.0);
+				float norm_x = std::clamp(touchPoint.scenePosition().x() / width, 0.0, 1.0);
+				float norm_y = std::clamp(touchPoint.scenePosition().y() / height, 0.0, 1.0);
 
 				// Touching edges of screen is a touchpad click
 				if(norm_x <= 0.05 || norm_x >= 0.95 || norm_y <= 0.05 || norm_y >= 0.95)
@@ -1363,7 +1477,11 @@ void StreamSession::UpdateGamepads()
 			{
 				haptics_handheld--;
 			}
-			QTimer::singleShot(1000, this, [this, controller] {
+			// The controller can go away within that second (dropped, turned
+			// off); QPointer turns that into a no-op instead of a crash.
+			QTimer::singleShot(1000, this, [this, controller = QPointer<Controller>(controller)] {
+				if (!controller)
+					return;
 				controller->ChangePlayerIndex(player_index);
 				{
 					uint8_t scaled[3];
@@ -2271,6 +2389,9 @@ void StreamSession::PushAudioFrame(int16_t *og_buf, size_t samples_count)
 			audio_window_frames = audio_window_dry = 0;
 			audio_last_raise_us = 0;
 			audio_first_frame_us = now;
+			audio_window_stalls = 0;
+			audio_window_max_gap_ms = 0;
+			audio_last_frame_us = 0;
 			audio_clean_windows = 0;
 			audio_pcm_peak = 0;
 			audio_full_scale_samples = audio_measured_samples = 0;
@@ -2301,7 +2422,9 @@ void StreamSession::PushAudioFrame(int16_t *og_buf, size_t samples_count)
 		audio_queued_max_us = std::max(audio_queued_max_us, queued_us);
 		if(audio_window_frames > 0)
 			audio_queued_min_us = std::min(audio_queued_min_us, queued_us);
+		const double arrival_gap_ms = audio_last_frame_us ? (now - audio_last_frame_us) / 1000.0 : 0.0;
 		audio_last_frame_us = now;
+		audio_window_max_gap_ms = std::max(audio_window_max_gap_ms, arrival_gap_ms);
 		// The queue starts empty: the first two seconds do not count.
 		bool ran_dry = queued == 0;
 #ifdef Q_OS_MACOS
@@ -2316,18 +2439,30 @@ void StreamSession::PushAudioFrame(int16_t *og_buf, size_t samples_count)
 			// Ran dry (a gap you hear): queue more from now on. One raise per
 			// stall: a single network hiccup empties it several frames in a row.
 			audio_window_dry++;
-			if(now - audio_last_raise_us > 1000000)
+			// A network stall far longer than the queue (Wi-Fi: 100+ ms) empties
+			// any queue worth having; 5 ms more would only add latency for good.
+			// Grow only for gaps a slightly longer queue would have covered.
+			const bool stall = arrival_gap_ms > audio_target_ms.load() + 30.0;
+			if(stall)
+				audio_window_stalls++;
+			else if(now - audio_last_raise_us > 1000000)
 			{
-				audio_target_ms = std::min(80.0, audio_target_ms.load() + 5.0);
+				audio_target_ms = native_audio
+					? p5m::audio::afterUnderrun(audio_target_ms.load(), arrival_gap_ms)
+					: std::min(80.0, audio_target_ms.load() + 5.0);
 				audio_last_raise_us = now;
 			}
 		}
 		audio_window_frames++;
 		if(now - audio_window_start_us >= 10000000)
 		{
-			CHIAKI_LOGI(log.GetChiakiLog(), "[audio] 10s: %u frames of %zu samples, queued min %.1f avg %.1f max %.1f ms (+%.0f ms device buffer), ran dry %u times, target %.1f ms",
+			CHIAKI_LOGI(log.GetChiakiLog(), "[audio] 10s: %u frames of %zu samples, queued min %.1f avg %.1f max %.1f ms (+%.0f ms device buffer), ran dry %u times (%u in network stalls), longest gap between packets %.1f ms, target %.1f ms",
 				audio_window_frames, samples_count, audio_queued_min_us == UINT64_MAX ? 0.0 : audio_queued_min_us / 1000.0, audio_queued_sum_us / 1000.0 / audio_window_frames, audio_queued_max_us / 1000.0,
-				device_latency_ms, audio_window_dry, audio_target_ms.load());
+				device_latency_ms, audio_window_dry, audio_window_stalls, audio_window_max_gap_ms, audio_target_ms.load());
+			const double window_gap_ms = audio_window_max_gap_ms;
+			audio_window_max_gap_ms = 0;
+			const unsigned window_stalls = audio_window_stalls;
+			audio_window_stalls = 0;
 			double trimmed_ms = 0;
 #ifdef Q_OS_MACOS
 			if(native_audio)
@@ -2346,10 +2481,12 @@ void StreamSession::PushAudioFrame(int16_t *og_buf, size_t samples_count)
 			{
 				// Uma janela boa não basta para retirar a reserva recém-aprendida.
 				// Três janelas estáveis; redução gradual evita oscilação e cortes.
-				if(!spare)
-					audio_clean_windows = 0;
-				else if(++audio_clean_windows >= 3)
-					audio_target_ms = std::max(block_ms, audio_target_ms.load() - 2.5);
+				// A window whose only gaps were long stalls says nothing about
+				// the queue: neither reset nor count it.
+				const bool only_stalls = audio_window_dry > 0 && window_stalls == audio_window_dry;
+				if(!only_stalls)
+					audio_target_ms = p5m::audio::afterWindow(audio_target_ms.load(), block_ms,
+						window_gap_ms, spare, audio_clean_windows);
 			}
 			else if(spare)
 				audio_target_ms = std::max(block_ms, audio_target_ms.load() - std::max(2.5, (audio_queued_min_us / 1000.0 - 8.0) / 2));

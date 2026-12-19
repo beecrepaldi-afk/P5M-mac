@@ -116,6 +116,9 @@ public:
     Q_INVOKABLE QString reportProblem();
     // Opens the macOS setting that lets the PS button reach the console instead of the Game Overlay.
     Q_INVOKABLE bool openControllerHomeButtonSettings();
+    // P5M: update notice (GitHub releases); "skip" waits for a newer one.
+    Q_INVOKABLE void skipUpdate(const QString &version);
+    Q_INVOKABLE void openUpdate(const QString &url);
     int runSystemAction(const QString &action, const QString &console_id);
     void refreshSystemConsoles();
     void captureSystemSessionMetrics(StreamSession *source);
@@ -247,6 +250,7 @@ public:
 signals:
     void systemIntegrationChanged();
     void systemDiagnosticsRequested();
+    void updateAvailable(const QString &version, const QString &url);
     void sessionChanged(StreamSession *session);
     void psnConnect(StreamSession *session, const QString &duid, const bool &ps5);
     void showPsnView();
@@ -279,6 +283,7 @@ signals:
     void psnLoginAccountIdError(const QString &error);
 
 private:
+    void checkForUpdates();
     QString system_model_status = QStringLiteral("Checking local model availability...");
     QString system_session_summary = QStringLiteral("Play a session to collect a diagnostic summary.");
     QString system_session_explanation;
@@ -335,9 +340,13 @@ private:
     QHash<int, QmlController*> controllers;
     DisplayServer regist_dialog_server;
     StreamSessionConnectInfo session_info = {};
+    int auto_reconnect_tries = 0;
+    bool auto_reconnect_active = false;
+    QElapsedTimer auto_reconnect_clock;
     SystemdInhibit *sleep_inhibit = {};
 #ifdef Q_OS_MACOS
     MacWakeSleep *mac_wake_sleep = {};
+    QTimer *controller_idle_timer = {};
 #elif defined(Q_OS_WINDOWS)
     WindowsWakeSleep *windows_wake_sleep = {};
 #endif

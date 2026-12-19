@@ -12,7 +12,6 @@
 #define TAKION_DATA_RESEND_TIMEOUT_MS 200
 #define TAKION_DATA_RESEND_WAKEUP_TIMEOUT_MS (TAKION_DATA_RESEND_TIMEOUT_MS/2)
 #define TAKION_DATA_RESEND_TRIES_MAX 25
-#define TAKION_SEND_BUFFER_SIZE 16
 
 #endif
 
@@ -68,8 +67,13 @@ error_packets:
 
 CHIAKI_EXPORT void chiaki_takion_send_buffer_fini(ChiakiTakionSendBuffer *send_buffer)
 {
+	// P5M: o aviso de parada vai sob o mutex. Sem ele, a thread podia testar
+	// o predicado, ver a fila vazia e dormir sem prazo logo depois deste
+	// sinal: o aviso se perdia e o join abaixo esperava para sempre.
+	chiaki_mutex_lock(&send_buffer->mutex);
 	send_buffer->should_stop = true;
 	ChiakiErrorCode err = chiaki_cond_signal(&send_buffer->cond);
+	chiaki_mutex_unlock(&send_buffer->mutex);
 	assert(err == CHIAKI_ERR_SUCCESS);
 	err = chiaki_thread_join(&send_buffer->thread, NULL);
 	assert(err == CHIAKI_ERR_SUCCESS);
@@ -247,7 +251,7 @@ static void takion_send_buffer_resend(ChiakiTakionSendBuffer *send_buffer)
 			if(packet->tries >= TAKION_DATA_RESEND_TRIES_MAX)
 			{
 				CHIAKI_LOGI(send_buffer->log, "Hit max retries of %d tries... giving up on packet with seqnum %#llx", TAKION_DATA_RESEND_TRIES_MAX, (unsigned long long)packet->seq_num);
-				ChiakiSeqNum32 ack_seq_nums[TAKION_SEND_BUFFER_SIZE];
+				ChiakiSeqNum32 ack_seq_nums[CHIAKI_TAKION_SEND_BUFFER_SIZE];
 				size_t ack_seq_nums_count;
 				chiaki_mutex_unlock(&send_buffer->mutex);
 				chiaki_takion_send_buffer_ack(send_buffer, packet->seq_num, ack_seq_nums, &ack_seq_nums_count);

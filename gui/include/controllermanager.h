@@ -36,6 +36,7 @@ class ControllerManager : public QObject
 		bool joystick_allow_background_events;
 		bool is_app_active;
 		bool moved;
+		bool used = false;
 		uint8_t dualsense_intensity;
 
 		void ControllerClosed(Controller *controller);
@@ -65,6 +66,9 @@ class ControllerManager : public QObject
 	signals:
 		void AvailableControllersUpdated();
 		void ControllerMoved();
+		// A button press or a clear stick push, at most once a second; the
+		// gyro and stick noise of a controller lying still don't count.
+		void ControllerUsed();
 };
 
 class Controller : public QObject

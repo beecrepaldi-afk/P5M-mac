@@ -18,7 +18,10 @@ Dialog {
     y: Math.round((root.height - height) / 2)
     modal: true
     Material.roundedScale: Material.MediumScale
-    onOpened: label.forceActiveFocus(Qt.TabFocusReason)
+    function focusAnswer() {
+        yesButton.forceActiveFocus(Qt.TabFocusReason);
+    }
+    onOpened: focusAnswer()
     onAccepted: {
         newDialogOpen = true;
         restoreFocus();
@@ -46,7 +49,7 @@ Dialog {
     function restoreFocus() {
         if (restoreFocusItem)
             restoreFocusItem.forceActiveFocus(Qt.TabFocusReason);
-        label.focus = false;
+        restoreFocusItem = null;
     }
 
     Component.onCompleted: {
@@ -55,21 +58,52 @@ Dialog {
         header.background = null;
     }
 
+    component AnswerFocus: Rectangle {
+        anchors.fill: parent
+        radius: 10
+        color: "transparent"
+        border.width: 2
+        border.color: "white"
+        visible: parent.activeFocus
+    }
+
     ColumnLayout {
         spacing: 20
 
         Label {
             id: label
-            Keys.onEscapePressed: dialog.reject()
-            Keys.onReturnPressed: dialog.accept()
-            Keys.onYesPressed: dialog.close()
         }
 
         RowLayout {
             Layout.alignment: Qt.AlignCenter
+            Keys.onEscapePressed: dialog.reject()
+            Keys.onYesPressed: dialog.close()
+            Keys.onPressed: (event) => {
+                const choices = [yesButton, noButton, laterButton];
+                const index = choices.findIndex(button => button.activeFocus);
+                if (index < 0)
+                    return;
+                let step = 0;
+                switch (event.key) {
+                case Qt.Key_Up:
+                case Qt.Key_Left: step = -1; break;
+                case Qt.Key_Down:
+                case Qt.Key_Right: step = 1; break;
+                case Qt.Key_Return:
+                case Qt.Key_Enter:
+                    event.accepted = true;
+                    choices[index].click();
+                    return;
+                default: return;
+                }
+                event.accepted = true;
+                choices[(index + step + choices.length) % choices.length].forceActiveFocus(Qt.TabFocusReason);
+            }
             spacing: 20
 
             Button {
+                id: yesButton
+                AnswerFocus {}
                 text: qsTr("Yes")
                 Material.background: Material.accent
                 flat: true
@@ -91,6 +125,8 @@ Dialog {
             }
 
             Button {
+                id: noButton
+                AnswerFocus {}
                 Material.background: Material.accent
                 text: qsTr("No")
                 flat: true
@@ -112,6 +148,8 @@ Dialog {
             }
 
             Button {
+                id: laterButton
+                AnswerFocus {}
                 Material.background: Material.accent
                 text: qsTr("Remind Me Later")
                 flat: true

@@ -187,6 +187,11 @@ void ControllerManager::CheckMoved()
 		this->moved = false;
 		emit ControllerMoved();
 	}
+	if(this->used)
+	{
+		this->used = false;
+		emit ControllerUsed();
+	}
 }
 
 void ControllerManager::SetIsAppActive(bool active)
@@ -470,10 +475,13 @@ void Controller::UpdateState(SDL_Event event)
 		case SDL_CONTROLLERBUTTONUP:
 			if(!HandleButtonEvent(event.cbutton))
 				return;
+			manager->used = true;
 			break;
 		case SDL_CONTROLLERAXISMOTION:
 			if(!HandleAxisEvent(event.caxis))
 				return;
+			if(event.caxis.value > 12000 || event.caxis.value < -12000)
+				manager->used = true;
 			break;
 #if SDL_VERSION_ATLEAST(2, 0, 14)
 		case SDL_CONTROLLERSENSORUPDATE:

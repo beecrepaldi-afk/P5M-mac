@@ -8,6 +8,7 @@
 #include "host.h"
 
 #include <QSettings>
+#include <algorithm>
 #include <QList>
 #include <QMap>
 #include <QRect>
@@ -263,6 +264,39 @@ class Settings : public QObject
 		void SetLogSanitize(bool enabled)      { settings.setValue("settings/log_sanitize", enabled); }
 		bool GetVSyncEnabled() const           { return settings.value("settings/vsync", false).toBool(); }
 		void SetVSyncEnabled(bool enabled)     { settings.setValue("settings/vsync", enabled); }
+		// P5M latency mode: 0 smooth (VSync), 1 low latency (guided tearing,
+		// short wait for late packets), 2 lowest (tearing anywhere, shortest
+		// wait). Older settings only had VSync on/off.
+		int GetLatencyMode() const
+		{
+			const QVariant v = settings.value("settings/latency_mode");
+			return v.isValid() ? std::clamp(v.toInt(), 0, 2) : (GetVSyncEnabled() ? 0 : 2);
+		}
+		void SetLatencyMode(int mode)
+		{
+			mode = std::clamp(mode, 0, 2);
+			settings.setValue("settings/latency_mode", mode);
+			SetVSyncEnabled(mode == 0);
+		}
+		// Automatic bitrate: 0 off (the setting as is), 1 only lowers (the
+		// setting is the ceiling), 2 up and down (the setting is where a new
+		// network starts; climbs to 100 Mbit/s while sessions are clean).
+		int GetBitrateAutoMode() const        { return std::clamp(settings.value("settings/bitrate_auto_mode", 2).toInt(), 0, 2); }
+		void SetBitrateAutoMode(int mode)     { settings.setValue("settings/bitrate_auto_mode", std::clamp(mode, 0, 2)); }
+		// MetalFX spatial upscaling of the video (costs ~5 ms of GPU a frame;
+		// the built-in Catmull-Rom enlarge is the default).
+		bool GetMetalFxEnabled() const        { return settings.value("settings/metalfx", false).toBool(); }
+		void SetMetalFxEnabled(bool on)       { settings.setValue("settings/metalfx", on); }
+		bool GetFrameGenEnabled() const       { return settings.value("settings/framegen", false).toBool(); }
+		bool GetHighRefreshEnabled() const    { return settings.value("settings/high_refresh", false).toBool(); }
+		void SetHighRefreshEnabled(bool on)   { settings.setValue("settings/high_refresh", on); }
+		void SetFrameGenEnabled(bool on)      { settings.setValue("settings/framegen", on); }
+		// P5M: interface language ("auto", "en", "es", "zh_CN", "hi").
+		QString GetLanguage() const           { return settings.value("settings/language", QStringLiteral("auto")).toString(); }
+		void SetLanguage(const QString &code) { settings.setValue("settings/language", code); }
+		bool GetTearSteerEnabled() const       { return GetLatencyMode() == 1; }
+		// How long a missing packet is waited for before it counts as lost.
+		unsigned GetReorderTimeoutUs() const   { static const unsigned us[] = { 16000, 6000, 3000 }; return us[GetLatencyMode()]; }
 		// P5M (macOS, Metal): experimental HDR output on screens that have it.
 		bool GetHdrOutputEnabled() const       { return settings.value("settings/hdr_output", false).toBool(); }
 		void SetHdrOutputEnabled(bool enabled) { settings.setValue("settings/hdr_output", enabled); }
@@ -310,6 +344,15 @@ class Settings : public QObject
 		void SetHapticOverride(float override)	{ settings.setValue("settings/haptic_override", override); }
 		// P5M (macOS): haptics of a DualSense over Bluetooth. 0 raw track
 		// (HID report 0x32), 1 Apple Core Haptics, 2 rumble from the track (SDL).
+		// P5M: turn Bluetooth DualSense controllers off when a session ends
+		bool GetTurnOffControllers() const			{ return settings.value("settings/turn_off_controllers", false).toBool(); }
+		void SetTurnOffControllers(bool off)		{ settings.setValue("settings/turn_off_controllers", off); }
+		// P5M: update check against the public GitHub releases
+		bool GetCheckUpdates() const				{ return settings.value("settings/check_updates", true).toBool(); }
+		void SetCheckUpdates(bool check)			{ settings.setValue("settings/check_updates", check); }
+		QString GetSkippedUpdate() const			{ return settings.value("settings/skipped_update").toString(); }
+		void SetSkippedUpdate(const QString &version)	{ settings.setValue("settings/skipped_update", version); }
+
 		int GetMacBluetoothHaptics() const			{ return settings.value("settings/mac_bt_haptics", 0).toInt(); }
 		void SetMacBluetoothHaptics(int mode)		{ settings.setValue("settings/mac_bt_haptics", mode); }
 

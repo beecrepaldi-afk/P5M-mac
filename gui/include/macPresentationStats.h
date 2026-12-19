@@ -22,31 +22,34 @@ struct PresentationSnapshot {
 // callbacks da interface repetindo o quadro não representam vídeo novo.
 class PresentationStats {
 public:
-    void record(std::uint64_t frameId, double timestampSeconds,
+    // Returns the interval since the previous new picture (0 when this one
+    // is not new or starts a new base).
+    double record(std::uint64_t frameId, double timestampSeconds,
                 double refreshPeriodSeconds, bool fixedRefresh)
     {
         if(!std::isfinite(timestampSeconds) || timestampSeconds <= 0.0)
         {
             interrupt();
-            return;
+            return 0.0;
         }
         if(hasFrame_ && frameId < lastFrameId_)
         {
             ++window_.outOfOrderCallbacks;
-            return;
+            return 0.0;
         }
         if(hasFrame_ && frameId == lastFrameId_)
         {
             ++window_.repeatedCallbacks;
-            return;
+            return 0.0;
         }
         if(hasTimestamp_ && timestampSeconds <= lastTimestampSeconds_)
         {
             ++window_.outOfOrderCallbacks;
-            return;
+            return 0.0;
         }
 
         ++window_.uniqueFrames;
+        double result_interval = 0.0;
         if(hasTimestamp_)
         {
             const double interval = timestampSeconds - lastTimestampSeconds_;
@@ -60,11 +63,13 @@ public:
                     periods < 2.5 ? 2 : periods < 3.5 ? 3 : 4;
                 ++window_.intervalBuckets[bucket];
             }
+            result_interval = interval;
         }
         lastFrameId_ = frameId;
         lastTimestampSeconds_ = timestampSeconds;
         hasFrame_ = true;
         hasTimestamp_ = true;
+        return result_interval;
     }
 
     // Sem vídeo ou após pausa, a primeira apresentação cria uma nova base.

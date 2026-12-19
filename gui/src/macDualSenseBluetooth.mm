@@ -456,7 +456,7 @@ void MacDualSenseBluetooth::Impl::loop()
 	const bool power = fullPower();
 	CHIAKI_LOGI(log, "[haptics-bt] full motor power %s", power ? "accepted" : "refused");
 	IOHIDDeviceScheduleWithRunLoop(device, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
-	unsigned busy = 0;
+	unsigned busy = 0, recovered = 0;
 
 	uint64_t next = nowNs();
 	uint64_t last_power = next, last_diary = next, last_reopen = 0;
@@ -464,12 +464,21 @@ void MacDualSenseBluetooth::Impl::loop()
 	{
 		next += PERIOD_NS;
 
-		// The link still carries MAX_IN_FLIGHT reports: leave the track in the
-		// queue for the next period (it squeezes or drops the oldest).
+		// A callback often lands just after the tick. Reuse that slot as
+		// soon as possible rather than throwing away a whole 10.67 ms.
+		// Keep the 0x39 double-block experiment on its original cadence.
 		if(reports->inFlight() >= MAX_IN_FLIGHT)
 		{
 			busy++;
-			goto after_send;
+			if(BLOCKS_PER_REPORT != 1 || !reports->waitForSlot(next, [] { return nowNs(); },
+				[this](uint64_t left) {
+					const auto result = CFRunLoopRunInMode(kCFRunLoopDefaultMode, double(left) / 1e9, true);
+					return running.load(std::memory_order_relaxed) && result == kCFRunLoopRunHandledSource;
+				}))
+				goto after_send;
+			++recovered;
+			// Never catch up by bursting two reports into the controller.
+			next = nowNs() + PERIOD_NS;
 		}
 		{
 		bool send_any = false, signal_any = false;
@@ -639,12 +648,12 @@ after_send:
 			last_diary = now;
 			CHIAKI_LOGI(log, "[haptics-bt] 10s: sent %u (%u silent), gaps %u, late %u, refused %u, parked %u, "
 				"queue avg %zu peak %zu B, dropped %zu B, ring skipped %u full %u, resampled %u, "
-				"missed deadlines %u, busy %u, submit avg %.2f peak %.2f ms, delivered avg %.1f peak %.1f ms, failed %u",
+				"missed deadlines %u, busy %u, submit avg %.2f peak %.2f ms, delivered avg %.1f peak %.1f ms, failed %u, slots recovered %u",
 				sent, sent_silent, gaps, late, refused, parks, loops ? queue_sum / loops : 0, queue_peak, dropped,
 				ring_skipped.exchange(0), ring_full.exchange(0), resampled, missed,
 				busy, sent ? send_sum_ns / 1e6 / sent : 0.0, send_peak_ns / 1e6,
-				reports->done ? reports->sum_ns / 1e6 / reports->done : 0.0, reports->peak_ns / 1e6, reports->failed);
-			busy = reports->done = reports->failed = 0;
+				reports->done ? reports->sum_ns / 1e6 / reports->done : 0.0, reports->peak_ns / 1e6, reports->failed, recovered);
+			recovered = busy = reports->done = reports->failed = 0;
 			reports->sum_ns = reports->peak_ns = 0;
 			sent = sent_silent = gaps = late = refused = parks = missed = resampled = 0;
 			queue_peak = queued;

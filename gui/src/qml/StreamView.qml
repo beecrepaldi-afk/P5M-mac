@@ -297,6 +297,27 @@ Item {
         }
     }
 
+    // P5M: live stats drawn in the stream's own layer (a window on top
+    // would make macOS compose the screen and add a refresh of latency).
+    Rectangle {
+        visible: streamStatsVisible && Chiaki.window.runtimeRendererBackend === 2 && Chiaki.window.liveStatsText.length > 0
+        anchors { right: parent.right; verticalCenter: parent.verticalCenter; rightMargin: 8 }
+        width: liveStatsLabel.implicitWidth + 24
+        height: liveStatsLabel.implicitHeight + 20
+        radius: 10
+        color: "#8c000000"
+        z: 50
+        Label {
+            id: liveStatsLabel
+            anchors.centerIn: parent
+            text: Chiaki.window.liveStatsText
+            color: "white"
+            font.family: "Menlo"
+            font.pixelSize: 13
+            horizontalAlignment: Text.AlignRight
+        }
+    }
+
     Component {
         id: streamStatsContent
         Item {

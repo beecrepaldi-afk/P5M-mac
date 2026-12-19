@@ -30,6 +30,10 @@ class QString;
 // strip around the camera housing) while the window covers it; 0 otherwise.
 double macWindowHiddenTop(QWindow *window);
 
+// True while some of the window can be seen: on screen, not minimized, not
+// fully covered by other windows, on the current Space.
+bool macWindowCanBeSeen(QWindow *window);
+
 // Fullscreen without a macOS fullscreen Space: a borderless window over the
 // whole panel, menu bar and Dock hidden. The native fullscreen keeps the
 // strip around the camera black; this one lets the picture use every pixel

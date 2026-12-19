@@ -41,17 +41,25 @@ DialogView {
     function rowsFor(category) {
         switch (category) {
         case "screen": return [
-            { kind: "choice", label: qsTr("Vertical sync"),
-              hint: qsTr("On: no tearing. Off: about one frame less latency, with tearing kept away from the middle of the screen."),
-              options: [qsTr("Off"), qsTr("On")],
-              get: () => Chiaki.settings.vSyncEnabled ? 1 : 0,
+            { kind: "choice", label: qsTr("Latency mode"),
+              hint: qsTr("Smooth: vertical sync, no tearing, steadiest picture; best over Wi-Fi or the internet. Low latency: about one frame less, without vertical sync; P5M aims the tear at the blank moment between refreshes, but a horizontal tear line can still show in fast motion. For a good home network. Lowest: shows each frame at once, so tearing shows anywhere on screen, and waits least for late packets."),
+              options: [qsTr("Smooth"), qsTr("Low latency"), qsTr("Lowest")],
+              get: () => Chiaki.settings.latencyMode,
               set: (i) => {
-                  Chiaki.settings.vSyncEnabled = i === 1;
+                  const was = Chiaki.settings.latencyMode;
+                  Chiaki.settings.latencyMode = i;
+                  // Tell once per run what the faster modes cost: they turn off
+                  // vertical sync, so a tear line can show.
+                  if (i > 0 && was === 0 && !dialog.tearingNoticeShown) {
+                      dialog.tearingNoticeShown = true;
+                      root.showInfoDialog(qsTr("Screen tearing"),
+                          qsTr("Low latency and Lowest turn off vertical sync to show frames sooner. In fast motion you may see a horizontal tear line across the picture. Choose Smooth for a picture without tearing."));
+                  }
                   if (Chiaki.window.runtimeRendererBackend === 1 && Chiaki.settings.restartApplication())
                       Qt.quit();
               } },
             { kind: "choice", label: qsTr("HDR (experimental)"),
-              hint: qsTr("Experimental, not tested yet. Uses the display's available extended brightness. Displays without extra headroom use SDR tone mapping. On also asks the PS5 for HDR (H265 HDR codec). Menus keep their look, so nothing switches between menu and game."),
+              hint: qsTr("Experimental, not tested yet. Uses the display's available extended brightness. Displays without extra headroom use SDR tone mapping. On also asks the PS5 for HDR (H265 HDR codec). Menus keep their look, so nothing switches between menu and game. Latency: while a scene uses the extra brightness, macOS composes the screen, adding 20 to 35 ms (measured on a MacBook Air). Leave it off for the lowest latency."),
               shown: () => Qt.platform.os === "osx" && Chiaki.settings.rendererBackend === 2,
               options: [qsTr("Off"), qsTr("On")],
               get: () => Chiaki.settings.hdrOutput ? 1 : 0,
@@ -69,6 +77,24 @@ DialogView {
                           Chiaki.settings.codecRemotePS5 = 1;
                   }
               } },
+            { kind: "choice", label: qsTr("Upscaling"),
+              hint: qsTr("How the video is enlarged to the screen. Sharp is a fast built-in filter. MetalFX is Apple's upscaler: a little crisper on large screens, costs about 5 ms of GPU each frame (adds latency). Not used with HDR."),
+              shown: () => Qt.platform.os === "osx" && Chiaki.window.runtimeRendererBackend === 2,
+              options: [qsTr("Sharp"), "MetalFX"],
+              get: () => Chiaki.settings.metalFx ? 1 : 0,
+              set: (i) => Chiaki.settings.metalFx = i === 1 },
+            { kind: "choice", label: qsTr("Frame generation"),
+              hint: qsTr("Predicts motion between frames when a 30 fps game repeats each picture consistently. Fast motion may blur edges. For experimental 60 to 120 fps, also enable High refresh and Smooth on a 120 Hz ProMotion display."),
+              shown: () => Qt.platform.os === "osx" && Chiaki.window.runtimeRendererBackend === 2,
+              options: [qsTr("Off"), qsTr("On")],
+              get: () => Chiaki.settings.frameGen ? 1 : 0,
+              set: (i) => Chiaki.settings.frameGen = i === 1 },
+            { kind: "choice", label: qsTr("High refresh (ProMotion)"),
+              hint: qsTr("In Smooth mode, requests the highest refresh rate on a variable refresh display. Actual refresh depends on macOS. May use more power. No effect on 60 Hz displays."),
+              shown: () => Qt.platform.os === "osx" && Chiaki.window.runtimeRendererBackend === 2,
+              options: [qsTr("Off"), qsTr("On")],
+              get: () => Chiaki.settings.highRefresh ? 1 : 0,
+              set: (i) => Chiaki.settings.highRefresh = i === 1 },
             { kind: "choice", label: qsTr("Stream stats"),
               hint: qsTr("Shows bitrate, latency and lost frames over the game."),
               options: [qsTr("Hidden"), qsTr("Shown")],
@@ -86,6 +112,16 @@ DialogView {
               options: ["360p", "540p", "720p", "1080p"],
               get: () => Chiaki.settings.resolutionRemotePS5 - 1,
               set: (i) => { Chiaki.settings.resolutionRemotePS5 = i + 1; Chiaki.settings.bitrateRemotePS5 = 0; } },
+            { kind: "choice", label: qsTr("Bitrate"),
+              hint: qsTr("What is asked of the PS5, at home and away. Automatic uses the resolution's default. The PS5 encodes with a variable rate: in calm scenes it sends less than asked, and the stats show what it aims at and what arrives. Above 100 Mbps is for a strong home network; the PS5 drops the stream if asked for more than 250."),
+              options: [qsTr("Automatic"), "15 Mbps", "25 Mbps", "40 Mbps", "60 Mbps", "80 Mbps", "100 Mbps", "150 Mbps", "200 Mbps", "250 Mbps"],
+              get: () => Math.max(0, [0, 15000, 25000, 40000, 60000, 80000, 100000, 150000, 200000, 250000].indexOf(Chiaki.settings.bitrateLocalPS5)),
+              set: (i) => { const v = [0, 15000, 25000, 40000, 60000, 80000, 100000, 150000, 200000, 250000][i]; Chiaki.settings.bitrateLocalPS5 = v; Chiaki.settings.bitrateRemotePS5 = v; } },
+            { kind: "choice", label: qsTr("Bitrate learning"),
+              hint: qsTr("Learned per network between sessions, from packet loss. Up and down: the bitrate above is where a new network starts and clean sessions climb up to 100 Mbps. Only lowers: the bitrate above is the ceiling. Off: always the bitrate above."),
+              options: [qsTr("Off"), qsTr("Only lowers"), qsTr("Up and down")],
+              get: () => Chiaki.settings.bitrateAutoMode,
+              set: (i) => Chiaki.settings.bitrateAutoMode = i },
             { kind: "choice", label: qsTr("Spatial audio"),
               hint: qsTr("Ready for surround streams with a verified channel layout. Current PS5 streams support mono or stereo and play directly; surround reception is not verified yet. With compatible surround input, headphones and built-in speakers use Apple's spatial processing while HDMI keeps multichannel output. Changes apply to the next session."),
               shown: () => Qt.platform.os === "osx",
@@ -110,8 +146,34 @@ DialogView {
               shown: () => Qt.platform.os === "osx",
               hint: qsTr("macOS can keep the PS button for itself. Open the setting and let apps handle it, so the press only goes to the PS5."),
               action: () => { if (!Chiaki.openControllerHomeButtonSettings()) root.showInfoDialog(qsTr("PS button"), qsTr("Open System Settings > Game Controllers and set the Home button to let apps handle it. A controller must be connected.")); } },
+            { kind: "choice", label: qsTr("Turn off the controller after playing"),
+              shown: () => Qt.platform.os === "osx",
+              hint: qsTr("When a session ends, a DualSense on Bluetooth turns off after a minute without use, to save battery. Press the PS button to turn it back on."),
+              options: [qsTr("Off"), qsTr("On")],
+              get: () => Chiaki.settings.turnOffControllers ? 1 : 0,
+              set: (i) => Chiaki.settings.turnOffControllers = (i === 1) },
         ];
         case "general": return [
+            { kind: "choice", label: qsTr("Language"),
+              hint: qsTr("Automatic follows the Mac's language when it is one of these, and English otherwise. Changes right away."),
+              // Each language in its own name, so it can be found from any of them.
+              options: [qsTr("Automatic"), "English", "Español", "中文（简体）", "हिन्दी"],
+              get: () => Chiaki.settings.language,
+              set: (i) => {
+                  Chiaki.settings.language = i;
+                  // Retranslating rebuilds the category list, which jumps back
+                  // to the first one: return to this row.
+                  Qt.callLater(() => {
+                      categoryList.currentIndex = dialog.categoryKeys.indexOf("general");
+                      rows.currentIndex = 0;
+                      dialog.focusRows();
+                  });
+              } },
+            { kind: "choice", label: qsTr("Check for updates"),
+              hint: qsTr("When P5M opens, look for a newer version on GitHub."),
+              options: [qsTr("On"), qsTr("Off")],
+              get: () => Chiaki.settings.checkUpdates ? 0 : 1,
+              set: (i) => Chiaki.settings.checkUpdates = (i === 0) },
             { kind: "choice", label: qsTr("When the stream ends"),
               hint: qsTr("What happens to the PS5 when you leave the stream."),
               options: [qsTr("Leave it on"), qsTr("Rest mode"), qsTr("Ask")],
@@ -141,6 +203,8 @@ DialogView {
     // Set when L1/R1 switch category from inside the rows: the new rows take
     // focus once they exist (the old ones are gone by then).
     property bool rowsWanted: false
+    // The tearing notice shows once per opening of the settings.
+    property bool tearingNoticeShown: false
     function focusRows() {
         if (rows.count === 0)
             return;

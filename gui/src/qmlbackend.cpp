@@ -20,6 +20,7 @@
 #include "macWakeSleep.h"
 #include "macStreamActivity.h"
 #include "macControllerGestures.h"
+#include "macControllerPower.h"
 #include "macSystemIntegration.h"
 #elif defined(Q_OS_WINDOWS)
 #include "windowsWakeSleep.h"
@@ -53,6 +54,11 @@
 #endif
 #include <QtConcurrent>
 #include <QTimer>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 extern "C" {
 #include <chiaki/time.h>
@@ -367,6 +373,7 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     connect(ControllerManager::GetInstance(), &ControllerManager::AvailableControllersUpdated, this, &QmlBackend::updateControllers);
     connect(settings_qml, &QmlSettings::allowJoystickBackgroundEventsChanged, this, &QmlBackend::setAllowJoystickBackgroundEvents);
     connect(window, &QmlMainWindow::activeChanged, this, &QmlBackend::setIsAppActive);
+    connect(settings_qml, &QmlSettings::languageChanged, window, &QmlMainWindow::retranslateUi);
     connect(this, &QmlBackend::sessionChanged, this, &QmlBackend::setIsAppActive);
     setAllowJoystickBackgroundEvents();
     setIsAppActive();
@@ -453,6 +460,31 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     connect(mac_wake_sleep, &MacWakeSleep::wokeUp, this, &QmlBackend::resumeFromSleep);
     connect(ControllerManager::GetInstance(), &ControllerManager::ControllerMoved, mac_wake_sleep, &MacWakeSleep::simulateUserActivity);
     connect(this, &QmlBackend::sessionChanged, this, [](StreamSession *s) { setMacStreamActivity(s != nullptr); });
+    // P5M: after a session, the controllers turn off once they go unused for
+    // a minute (if asked), so navigating the app with them keeps them on.
+    controller_idle_timer = new QTimer(this);
+    controller_idle_timer->setSingleShot(true);
+    controller_idle_timer->setInterval(60 * 1000);
+    connect(controller_idle_timer, &QTimer::timeout, this, [this]() {
+        qCInfo(chiakiGui) << "Controller idle countdown ended";
+        if (!session && this->settings->GetTurnOffControllers())
+            macTurnOffBluetoothControllers();
+    });
+    connect(ControllerManager::GetInstance(), &ControllerManager::ControllerUsed, this, [this]() {
+        if (!controller_idle_timer->isActive())
+            return;
+        controller_idle_timer->start();
+        static qint64 last_logged = 0;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now - last_logged > 10000) {
+            last_logged = now;
+            qCInfo(chiakiGui) << "Controller used; idle countdown restarted (60 s)";
+        }
+    });
+    connect(this, &QmlBackend::sessionChanged, this, [this](StreamSession *s) {
+        if (s)
+            controller_idle_timer->stop();
+    });
 #elif defined(Q_OS_WINDOWS)
     windows_wake_sleep = new WindowsWakeSleep(this);
     connect(windows_wake_sleep, &WindowsWakeSleep::wokeUp, this, &QmlBackend::resumeFromSleep);
@@ -478,6 +510,108 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
             emit systemIntegrationChanged();
         }
     });
+#ifdef P5M_MAC_VERSION
+    // A few seconds after launch, off the start-up path.
+    QTimer::singleShot(4000, this, &QmlBackend::checkForUpdates);
+#endif
+}
+
+// P5M: "0.1.0-beta.4" > "0.1.0-beta.3" > "0.1.0-alpha"; a release without a
+// suffix is newer than any of its betas. -1, 0 or 1.
+static int p5m_compare_versions(QString a, QString b)
+{
+    auto split = [](QString v, QList<int> &core, QStringList &pre) {
+        if (v.startsWith('v'))
+            v.remove(0, 1);
+        const int dash = v.indexOf('-');
+        const QString c = dash < 0 ? v : v.left(dash);
+        for (const QString &part : c.split('.'))
+            core.append(part.toInt());
+        while (core.size() < 3)
+            core.append(0);
+        if (dash >= 0)
+            pre = v.mid(dash + 1).split('.');
+    };
+    QList<int> ca, cb;
+    QStringList pa, pb;
+    split(a, ca, pa);
+    split(b, cb, pb);
+    for (int i = 0; i < 3; i++)
+        if (ca[i] != cb[i])
+            return ca[i] < cb[i] ? -1 : 1;
+    if (pa.isEmpty() != pb.isEmpty())
+        return pa.isEmpty() ? 1 : -1;
+    for (int i = 0; i < qMin(pa.size(), pb.size()); i++) {
+        bool na, nb;
+        const int ia = pa[i].toInt(&na), ib = pb[i].toInt(&nb);
+        if (na && nb) {
+            if (ia != ib)
+                return ia < ib ? -1 : 1;
+        } else if (pa[i] != pb[i])
+            return pa[i] < pb[i] ? -1 : 1;
+    }
+    return pa.size() == pb.size() ? 0 : (pa.size() < pb.size() ? -1 : 1);
+}
+
+void QmlBackend::checkForUpdates()
+{
+#ifdef P5M_MAC_VERSION
+    if (!settings->GetCheckUpdates())
+        return;
+    auto *net = new QNetworkAccessManager(this);
+    QNetworkRequest request(QUrl("https://api.github.com/repos/beecrepaldi-afk/P5M-mac/releases?per_page=10"));
+    request.setRawHeader("Accept", "application/vnd.github+json");
+    request.setRawHeader("User-Agent", "P5M/" P5M_MAC_VERSION);
+    request.setTransferTimeout(15000);
+    QNetworkReply *reply = net->get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, net]() {
+        reply->deleteLater();
+        net->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            qCInfo(chiakiGui) << "Update check failed:" << reply->errorString();
+            return;
+        }
+        QString best, best_url;
+        for (const QJsonValue &v : QJsonDocument::fromJson(reply->readAll()).array()) {
+            const QJsonObject release = v.toObject();
+            if (release.value("draft").toBool())
+                continue;
+            const QString tag = release.value("tag_name").toString();
+            if (tag.isEmpty())
+                continue;
+            if (best.isEmpty() || p5m_compare_versions(tag, best) > 0) {
+                best = tag;
+                best_url = release.value("html_url").toString();
+            }
+        }
+        // P5M_PRETEND_VERSION=0.1.0-beta.1 shows the notice on a current build (testing).
+        const QString current = qEnvironmentVariableIsEmpty("P5M_PRETEND_VERSION")
+            ? QStringLiteral(P5M_MAC_VERSION) : qEnvironmentVariable("P5M_PRETEND_VERSION");
+        if (best.isEmpty() || p5m_compare_versions(best, current) <= 0) {
+            qCInfo(chiakiGui) << "Update check: up to date";
+            return;
+        }
+        const QString version = best.startsWith('v') ? best.mid(1) : best;
+        if (settings->GetSkippedUpdate() == version) {
+            qCInfo(chiakiGui) << "Update check:" << version << "available, skipped by the user";
+            return;
+        }
+        if (!best_url.startsWith("https://github.com/beecrepaldi-afk/P5M-mac/"))
+            best_url = "https://github.com/beecrepaldi-afk/P5M-mac/releases";
+        qCInfo(chiakiGui) << "Update check:" << version << "available";
+        emit updateAvailable(version, best_url);
+    });
+#endif
+}
+
+void QmlBackend::skipUpdate(const QString &version)
+{
+    settings->SetSkippedUpdate(version);
+}
+
+void QmlBackend::openUpdate(const QString &url)
+{
+    QDesktopServices::openUrl(QUrl(url));
 }
 
 bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer, bool use_metal_renderer)
@@ -1206,7 +1340,33 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             return;
 
         captureSystemSessionMetrics(session_for_connections);
-        if (chiaki_quit_reason_is_error(reason)) {
+        // P5M: a stream that was running and then lost the console (Wi-Fi
+        // drop, console closed the session) comes back by itself: a new
+        // session with the same details. Its own retry loop waits out the
+        // seconds the console still refuses (it holds the old session).
+        // Three tries; a stream that then ran for two minutes earns them back.
+        bool reconnect = false;
+        // A reconnect that ran out of its 20 s of retries (the network is still
+        // down) also tries again, while tries are left: about a minute in all.
+        const bool lost = reason_str.startsWith(QStringLiteral("Connection to the console lost"))
+            || (auto_reconnect_active && chiaki_quit_reason_is_error(reason));
+        if (lost && !getenv("P5M_NO_RECONNECT")) {
+            if (auto_reconnect_clock.isValid() && auto_reconnect_clock.elapsed() > 120000)
+                auto_reconnect_tries = 0;
+            reconnect = auto_reconnect_tries < 3;
+        }
+        if (reconnect) {
+            auto_reconnect_tries++;
+            auto_reconnect_clock.start();
+            auto_reconnect_active = true;
+            qCInfo(chiakiGui) << "Connection lost; reconnecting by itself, try" << auto_reconnect_tries;
+            const StreamSessionConnectInfo again = session_info;
+            QTimer::singleShot(300, this, [this, again]() {
+                if (!session)
+                    createSession(again);
+            });
+        } else if (chiaki_quit_reason_is_error(reason)) {
+            auto_reconnect_active = false;
             QString m = tr("Chiaki Session has quit") + ":\n" + chiaki_quit_reason_string(reason);
             if (!reason_str.isEmpty())
                 m += "\n" + tr("Reason") + ": \"" + reason_str + "\"";
@@ -1226,6 +1386,16 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         session_for_connections->deleteLater();
         session = nullptr;
         emit sessionChanged(session);
+#ifdef Q_OS_MACOS
+        // P5M: a session that ended normally starts the idle countdown that
+        // turns the controllers off, if asked; after an error the app may
+        // reconnect, so they stay on.
+        if (!chiaki_quit_reason_is_error(reason) && settings->GetTurnOffControllers())
+        {
+            controller_idle_timer->start();
+            qCInfo(chiakiGui) << "Controllers turn off after 60 s without use";
+        }
+#endif
 
         sleep_inhibit->release();
         setDiscoveryEnabled(true);
@@ -1259,6 +1429,8 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     connect(session, &StreamSession::AutoRegistSucceeded, this, &QmlBackend::finishAutoRegister);
 
     connect(session, &StreamSession::ConnectedChanged, this, [this, session_for_connections]() {
+        if (session_for_connections->IsConnected())
+            auto_reconnect_active = false;
         if (session != session_for_connections)
             return;
 

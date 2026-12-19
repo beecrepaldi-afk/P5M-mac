@@ -199,6 +199,21 @@ bool MacAudioOutput::open(uint32_t rate,uint8_t channels,const std::string &devi
        !set(s->output,kAudioUnitProperty_SetRenderCallback,kAudioUnitScope_Input,0,&callback,sizeof(callback),"Cannot set HAL callback")||
        !set(s->output,kAudioUnitProperty_MaximumFramesPerSlice,kAudioUnitScope_Global,0,&maxFrames,4,"Cannot configure HAL slice size")) return false;
     if(!useSpatial&&!set(s->output,kAudioUnitProperty_AudioChannelLayout,kAudioUnitScope_Input,0,&acl,sizeof(acl),"Cannot set direct PCM channel layout")) return false;
+    // P5M: a smaller device buffer (default 512 frames, ~10.7 ms at 48 kHz).
+    // The HAL serves each client the size it asks for. P5M_AUDIO_FRAMES=0
+    // keeps the system's.
+    {
+        const char *e=getenv("P5M_AUDIO_FRAMES");
+        UInt32 want=e?UInt32(std::max(0,atoi(e))):256;
+        if(want>0) {
+            auto a=address(kAudioDevicePropertyBufferFrameSize,kAudioDevicePropertyScopeOutput);
+            AudioValueRange range{}; UInt32 bytes=sizeof(range);
+            auto ra=address(kAudioDevicePropertyBufferFrameSizeRange,kAudioDevicePropertyScopeOutput);
+            if(AudioObjectGetPropertyData(s->device,&ra,0,nullptr,&bytes,&range)==noErr)
+                want=UInt32(std::clamp(double(want),range.mMinimum,range.mMaximum));
+            AudioObjectSetPropertyData(s->device,&a,0,nullptr,sizeof(want),&want);
+        }
+    }
     status=AudioUnitInitialize(s->output); if(status!=noErr) return fail("Cannot initialize HAL output",status);
     Float64 hardwareRate=rate; get(s->device,kAudioDevicePropertyNominalSampleRate,hardwareRate);
     for(auto property:std::initializer_list<AudioObjectPropertySelector>{kAudioDevicePropertyLatency,kAudioDevicePropertySafetyOffset,kAudioDevicePropertyBufferFrameSize}) {

@@ -29,6 +29,11 @@ cmake -S . -B build-mac -G Ninja \
 	-DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF \
 	-DPYTHON_EXECUTABLE="$FERRAMENTAS/chiaki-venv/bin/python" \
 	-DPython3_EXECUTABLE="$FERRAMENTAS/chiaki-venv/bin/python" \
-	-DCMAKE_PREFIX_PATH="$SDL;$BREW/opt/openssl@3;$BREW/opt/qt@6;$BREW/opt/protobuf@29"
+	-DCMAKE_PREFIX_PATH="$SDL;$BREW/opt/openssl@3;$BREW/opt/qt@6;$BREW/opt/protobuf@29" \
+	-DOpus_INCLUDE_DIRS="$BREW/opt/opus/include"
+# Opus_INCLUDE_DIRS: achado sozinho, o Opus vinha como /opt/homebrew/include,
+# que entra como -I antes de tudo. Desde 03/11/2026 o Homebrew liga ali o
+# OpenSSL 4, e o aia_openssl.c compilava com ele e ligava na libcrypto 3
+# (OPENSSL_sk_set_cmp_thunks indefinido no link).
 
 cmake --build build-mac --target chiaki

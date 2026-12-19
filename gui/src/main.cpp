@@ -13,6 +13,9 @@
 int real_main(int argc, char *argv[]);
 int main(int argc, char *argv[]) { return real_main(argc, argv); }
 
+#include <QFile>
+#include <QDir>
+#include <QStandardPaths>
 #include <streamsession.h>
 #include <settings.h>
 #include <host.h>
@@ -22,6 +25,7 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
 #include <QApplication>
 #include <QStyleHints>
 #include <QtTypes>
+#include "p5mlanguage.h"
 #ifdef Q_OS_MACOS
 #include "macControllerGestures.h"
 #include "macStreamActivity.h"
@@ -138,6 +142,18 @@ int real_main(int argc, char *argv[])
 #endif
 	QApplication app(argc, argv);
 
+#if defined(Q_OS_MACOS)
+	// P5M: a lib guarda ali a sessao da PSN que sobrou (patch 0065 do Quest).
+	// Um app fechado a forca no meio do jogo nunca chega ao fini, e a proxima
+	// conexao achava o console preso a sessao velha ("Host is down"); com o id
+	// em disco, a abertura seguinte apaga a sessao antes de criar outra.
+	{
+		const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+		if(!dir.isEmpty() && QDir().mkpath(dir))
+			qputenv("P5M_FILES_DIR", QFile::encodeName(dir));
+	}
+#endif
+
 #ifdef Q_OS_MACOS
 	migrateMacSettings();
 	// macOS only puts text fields in the focus chain by default, so dialogs
@@ -199,6 +215,7 @@ int real_main(int argc, char *argv[])
 	QStringList args = parser.positionalArguments();
 
 	Settings settings(parser.isSet(profile_option) ? parser.value(profile_option) : QString());
+	p5mApplyLanguage(settings.GetLanguage());
 	bool exit_app_on_stream_exit = parser.isSet(stream_exit_option);
 	if(parser.isSet(profile_option))
 		settings.SetCurrentProfile(parser.value(profile_option));

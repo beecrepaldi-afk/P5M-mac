@@ -40,6 +40,18 @@ public:
     {
         return std::count_if(slots.begin(), slots.end(), [](const Slot &slot) { return slot.busy; });
     }
+    // Pump the HID callback run loop only until the first reusable slot.
+    // A stalled device must not block the haptics worker or shutdown.
+    template<class Clock, class Pump>
+    bool waitForSlot(uint64_t deadline, Clock now, Pump pump)
+    {
+        while(inFlight() >= Count) {
+            const auto t = now();
+            if(t >= deadline || !pump(deadline - t))
+                return false;
+        }
+        return true;
+    }
     void complete(Slot &slot, uint64_t now, bool success)
     {
         if(slot.owner != this || !slot.busy)

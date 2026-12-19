@@ -1,5 +1,6 @@
 
 #include <chiaki/ffmpegdecoder.h>
+#include <chiaki/p5mlivestats.h>
 #include <chiaki/time.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/pixdesc.h>
@@ -13,6 +14,7 @@
 // through ffmpeg's hwaccel. Same output (a CVPixelBuffer in an AVFrame with a
 // VideoToolbox frames context), so the rest of the app does not change.
 #include <VideoToolbox/VideoToolbox.h>
+#include <pthread.h>
 #include <libavutil/hwcontext.h>
 
 typedef struct
@@ -79,6 +81,61 @@ static void cf_dict_set_int(CFMutableDictionaryRef d, CFStringRef key, int32_t v
 	CFRelease(n);
 }
 
+// P5M: the first VideoToolbox session of the process costs ~45 ms more than
+// the next ones (5 ms on a reconnect), and it was being paid when the first
+// picture arrived. A throwaway HEVC session made on a background thread as
+// soon as the decoder exists (well before the console sends video) pays it
+// early. Parameter sets: a black 1920x1080 10-bit picture encoded with x265
+// by us. P5M_VT_WARMUP=0 turns it off.
+static const uint8_t p5m_warm_vps[] = { 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x95, 0x98, 0x09 };
+static const uint8_t p5m_warm_sps[] = { 0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe4, 0xd9, 0x65, 0x66, 0x92, 0x4c, 0xaf, 0x01, 0x68, 0x08, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x40 };
+static const uint8_t p5m_warm_pps[] = { 0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40 };
+
+static void p5m_warm_out_cb(void *a, void *b, OSStatus st, VTDecodeInfoFlags f, CVImageBufferRef img, CMTime pts, CMTime dur)
+{
+	(void)a; (void)b; (void)st; (void)f; (void)img; (void)pts; (void)dur;
+}
+
+// Result, read by the real session (the log given at init does not outlive it).
+static _Atomic int p5m_warm_us = -1;
+
+static void *p5m_vt_warmup_thread(void *user)
+{
+	(void)user;
+	const uint64_t t0 = chiaki_time_now_monotonic_us();
+	const uint8_t *ptrs[3] = { p5m_warm_vps, p5m_warm_sps, p5m_warm_pps };
+	const size_t sizes[3] = { sizeof(p5m_warm_vps), sizeof(p5m_warm_sps), sizeof(p5m_warm_pps) };
+	CMVideoFormatDescriptionRef fmt = NULL;
+	OSStatus st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, ptrs, sizes, 4, NULL, &fmt);
+	if(st != noErr || !fmt)
+		return NULL;
+	CFMutableDictionaryRef spec = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionarySetValue(spec, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder, kCFBooleanTrue);
+	VTDecompressionOutputCallbackRecord cb = { p5m_warm_out_cb, NULL };
+	VTDecompressionSessionRef session = NULL;
+	st = VTDecompressionSessionCreate(NULL, fmt, spec, NULL, &cb, &session);
+	CFRelease(spec);
+	CFRelease(fmt);
+	if(session)
+	{
+		VTDecompressionSessionInvalidate(session);
+		CFRelease(session);
+	}
+	if(st == noErr)
+		p5m_warm_us = (int)(chiaki_time_now_monotonic_us() - t0);
+	return NULL;
+}
+
+static void p5m_vt_warmup(void)
+{
+	const char *env = getenv("P5M_VT_WARMUP");
+	if(env && env[0] == '0')
+		return;
+	pthread_t t;
+	if(pthread_create(&t, NULL, p5m_vt_warmup_thread, NULL) == 0)
+		pthread_detach(t);
+}
+
 static bool vt_direct_make_session(VtDirect *vt, ChiakiLog *log)
 {
 	const uint8_t *ptrs[3];
@@ -123,7 +180,9 @@ static bool vt_direct_make_session(VtDirect *vt, ChiakiLog *log)
 	CFRelease(empty);
 
 	VTDecompressionOutputCallbackRecord cb = { vt_direct_out_cb, vt };
+	const uint64_t p5m_t0 = chiaki_time_now_monotonic_us();
 	st = VTDecompressionSessionCreate(NULL, fmt, spec, attrs, &cb, &vt->session);
+	const double p5m_create_ms = (chiaki_time_now_monotonic_us() - p5m_t0) / 1000.0;
 	CFRelease(spec);
 	CFRelease(attrs);
 	if(st != noErr)
@@ -134,8 +193,8 @@ static bool vt_direct_make_session(VtDirect *vt, ChiakiLog *log)
 	}
 	VTSessionSetProperty(vt->session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
 	CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fmt);
-	CHIAKI_LOGI(log, "VT direct: decoding %s %dx%d with VideoToolbox (real-time, no ffmpeg)",
-			vt->hevc ? "HEVC" : "H.264", (int)dim.width, (int)dim.height);
+	CHIAKI_LOGI(log, "VT direct: decoding %s %dx%d with VideoToolbox (real-time, no ffmpeg), session made in %.1f ms (warm-up %.1f ms, -1 = none)",
+			vt->hevc ? "HEVC" : "H.264", (int)dim.width, (int)dim.height, p5m_create_ms, p5m_warm_us < 0 ? -1.0 : p5m_warm_us / 1000.0);
 	return true;
 }
 
@@ -372,6 +431,9 @@ static bool vt_direct_decode(ChiakiFfmpegDecoder *decoder, VtDirect *vt, const u
 		return false;
 	}
 	f->pts = pts;
+	// P5M: the coded size rides along, so the renderer can tell the PS5's
+	// repeated pictures (a few KB) from real ones (frame generation).
+	f->opaque = (void *)(intptr_t)size;
 	f->best_effort_timestamp = pts;
 	f->duration = duration;
 	f->sample_aspect_ratio = (AVRational){ 1, 1 };
@@ -481,6 +543,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 
 	// The stream has no B-frames: output each picture as soon as it decodes.
 	decoder->codec_context->flags |= AV_CODEC_FLAG_LOW_DELAY;
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+	decoder->codec_context->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+#endif
 	decoder->codec_context->framerate = decoder->synthetic_framerate;
 	decoder->codec_context->pkt_timebase = decoder->synthetic_time_base;
 	decoder->codec_context->time_base = decoder->synthetic_time_base;
@@ -506,6 +571,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 				vt->hdr = decoder->hdr_enabled;
 				decoder->vt_direct = vt;
 				CHIAKI_LOGI(log, "VT direct: on (CHIAKI_VT_DIRECT=0 turns it off)");
+				p5m_vt_warmup();
 			}
 		}
 	}
@@ -601,6 +667,9 @@ CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t bu
 			static unsigned count = 0;
 			uint64_t now = chiaki_time_now_monotonic_us();
 			uint64_t took = now - start_us;
+			p5m_live_timing(P5M_LIVE_DECODE, took);
+			if(ok)
+				p5m_live_count(P5M_LIVE_FRAMES_DECODED, 1);
 			sum_us += took;
 			if(took > max_us)
 				max_us = took;
@@ -625,6 +694,7 @@ CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t bu
 	AVPacket *packet = av_packet_alloc();
 	packet->data = buf;
 	packet->size = buf_size;
+	packet->opaque = (void *)(intptr_t)buf_size;
 	packet->pts = decoder->synthetic_packet_pts;
 	packet->dts = decoder->synthetic_packet_pts;
 	packet->duration = synthetic_duration_pts;
@@ -672,6 +742,8 @@ send_packet:
 		static unsigned count = 0, over_8ms = 0;
 		uint64_t now = chiaki_time_now_monotonic_us();
 		uint64_t took = now - decode_start_us;
+		p5m_live_timing(P5M_LIVE_DECODE, took);
+		p5m_live_count(P5M_LIVE_FRAMES_DECODED, 1);
 		sum_us += took;
 		if(took > max_us)
 			max_us = took;

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <climits>
 #include <vector>
 
 // SPSC: só consumidor avança read; clear publica um limite de descarte.
@@ -10,6 +11,7 @@ class MacAudioRing {
     size_t channels = 0, capacity = 0;
     std::atomic<uint64_t> read{0}, write{0}, discard{0};
     std::atomic<size_t> target{0},trimSlack{0};
+    size_t windowMin=SIZE_MAX, windowFrames=0, windowTarget=0; // consumer only
     std::atomic<uint64_t> trimmed{0},rebuffered{0};
     std::vector<float> last,crossfade;
     size_t crossfadeRemaining=0;
@@ -22,7 +24,7 @@ public:
     void reset(size_t frames, size_t count) {
         channels=count; capacity=frames; data.assign(frames*count,0); last.assign(count,0.f);
         trimmed=0; rebuffered=0; fadeInRemaining=fadeFrames; crossfadeRemaining=0; crossfade.assign(fadeFrames*count,0.f); silent=true;
-        read=0; write=0; discard=0; target=frames; clearVersion=0; starvation=0; seenClear=0; waiting=primingEnabled;
+        read=0; write=0; discard=0; target=frames; windowMin=SIZE_MAX; windowFrames=0; clearVersion=0; starvation=0; seenClear=0; waiting=primingEnabled;
     }
     // Configurar com consumidor parado; espera inicial/rebuffer sem bloquear áudio.
     void enablePriming(bool enabled) { primingEnabled=enabled; waiting=enabled; }
@@ -50,19 +52,41 @@ public:
     size_t pop(float **planes,size_t count) {
         silent=true;
         auto version=clearVersion.load(std::memory_order_acquire);
-        if(version!=seenClear) { seenClear=version; waiting=primingEnabled; fadeInRemaining=fadeFrames; crossfadeRemaining=0; }
+        if(version!=seenClear) { seenClear=version; windowMin=SIZE_MAX; windowFrames=0; waiting=primingEnabled; fadeInRemaining=fadeFrames; crossfadeRemaining=0; }
         auto r=read.load(std::memory_order_relaxed),w=write.load(std::memory_order_acquire);
         r=std::max(r,discard.load(std::memory_order_acquire));
         // O produtor pode publicar clear depois do snapshot de write.
         w=std::max(w,r);
-        const auto limit=std::max(count,target.load(std::memory_order_relaxed));
+        const auto goal=target.load(std::memory_order_relaxed);
+        // A lower target cannot retroactively turn the old reserve into excess.
+        if(goal!=windowTarget) {
+            windowTarget=goal; windowMin=SIZE_MAX; windowFrames=0;
+        }
+        const auto limit=std::max(count,goal);
         const auto slack=std::max(count*2,trimSlack.load(std::memory_order_relaxed));
         const auto oldRead=r;
         size_t cut=0;
-        // Um pacote chegando entre callbacks é normal: cortar só após ultrapassar
-        // a folga. Histerese volta ao alvo em vez de descartar em toda leitura.
-        if(w-r>limit && w-r-limit>slack) {
-            cut=size_t(w-r-limit); r+=cut;
+        // P5M: cut only the excess that stayed for a whole window (about 1 s,
+        // judged by the smallest queue seen in it). The PS5 sends sound in
+        // bursts with gaps of up to ~50 ms; cutting each burst's peak back to
+        // the target threw away exactly what the next gap needed, and the
+        // queue ran dry right after (18/12 session: 7 cuts, 7 gaps). The
+        // window still follows a slow clock drift. Far over the target
+        // (8x the slack), cut at once as before.
+        const size_t q=size_t(w-r);
+        windowMin=std::min(windowMin,q);
+        windowFrames+=count;
+        const size_t windowLen=std::max<size_t>(count*8,trimSlack.load(std::memory_order_relaxed)*50);
+        size_t excess=0;
+        if(q>limit && q-limit>slack*8)
+            excess=q-limit;
+        else if(windowFrames>=windowLen) {
+            if(windowMin!=SIZE_MAX && windowMin>limit && windowMin-limit>slack/4)
+                excess=windowMin-limit;
+            windowMin=SIZE_MAX; windowFrames=0;
+        }
+        if(excess) {
+            cut=excess; r+=cut; windowMin=SIZE_MAX; windowFrames=0;
             trimmed.fetch_add(cut,std::memory_order_relaxed);
             crossfadeRemaining=fadeFrames;
             // Guardar a continuação antiga antes de publicar read e liberar esses

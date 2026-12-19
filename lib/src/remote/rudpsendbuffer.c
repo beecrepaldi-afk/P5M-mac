@@ -77,8 +77,13 @@ error_mutex:
 
 CHIAKI_EXPORT void chiaki_rudp_send_buffer_fini(ChiakiRudpSendBuffer *send_buffer)
 {
+	// P5M: o aviso de parada vai sob o mutex. Sem ele, a thread podia testar
+	// o predicado, ver a fila vazia e dormir sem prazo logo depois deste
+	// sinal: o aviso se perdia e o join abaixo esperava para sempre.
+	chiaki_mutex_lock(&send_buffer->mutex);
 	send_buffer->should_stop = true;
 	ChiakiErrorCode err = chiaki_cond_signal(&send_buffer->cond);
+	chiaki_mutex_unlock(&send_buffer->mutex);
 	assert(err == CHIAKI_ERR_SUCCESS);
 	err = chiaki_thread_join(&send_buffer->thread, NULL);
 	assert(err == CHIAKI_ERR_SUCCESS);

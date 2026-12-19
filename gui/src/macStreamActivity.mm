@@ -78,6 +78,16 @@ void installMacFullscreenAutoHide()
 	}];
 }
 
+bool macWindowCanBeSeen(QWindow *qwindow)
+{
+	NSView *view = reinterpret_cast<NSView *>(qwindow->winId());
+	NSWindow *window = view.window;
+	if (!window)
+		return true; // nothing to ask: never pause on a guess
+	return window.visible && !window.miniaturized && !NSApp.hidden
+		&& (window.occlusionState & NSWindowOcclusionStateVisible);
+}
+
 double macWindowHiddenTop(QWindow *qwindow)
 {
 	NSView *view = reinterpret_cast<NSView *>(qwindow->winId());

@@ -7,6 +7,7 @@
 #include <chiaki/time.h>
 
 #include "utils.h"
+#include "p5m_sonda.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,17 @@
 #define SESSION_CTRL_PORT 9295
 
 #define CTRL_EXPECT_TIMEOUT 5000
+
+// How long receiving over PSN may keep failing, with no packet read cleanly in between,
+// before the ctrl channel is given up. A single bad packet must not end it: without ctrl
+// the console stops hearing heartbeat replies and ends the session.
+#define CTRL_RUDP_ERROR_LIMIT_MS 10000
+#define CTRL_RUDP_ERROR_RETRY_MS 50
+
+// The console ends the session when no heartbeat reply reaches it for 30 seconds. Over PSN a
+// reply can be lost after its retries run out, so once the console has asked for one, a reply
+// is also sent on this interval without being asked.
+#define CTRL_RUDP_HEARTBEAT_REP_INTERVAL_MS 4950
 
 typedef enum ctrl_message_type_t {
 	CTRL_MESSAGE_TYPE_SESSION_ID = 0x33,
@@ -141,12 +153,14 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ctrl_init(ChiakiCtrl *ctrl, ChiakiSession *
 	ctrl->should_stop = false;
 	ctrl->login_pin_entered = false;
 	ctrl->login_pin_requested = false;
+	ctrl->p5m_features_sent = false;
 	ctrl->login_pin = NULL;
 	ctrl->login_pin_size = 0;
 	ctrl->cant_displaya = false;
 	ctrl->cant_displayb = false;
 	ctrl->msg_queue = NULL;
 	ctrl->keyboard_text_counter = 0;
+	ctrl->heartbeat_rep_last_ms = 0;
 	ctrl->sock = CHIAKI_INVALID_SOCKET;
 
 	err = chiaki_stop_pipe_init(&ctrl->stop_pipe);
@@ -422,6 +436,7 @@ static void *ctrl_thread_func(void *user)
 
 	CHIAKI_LOGI(ctrl->session->log, "Ctrl connected");
 
+	uint64_t rudp_error_since_ms = 0; // 0 while receiving cleanly
 	while(true)
 	{
 		bool overflow = false;
@@ -461,14 +476,32 @@ static void *ctrl_thread_func(void *user)
 		}
 		else
 		{
+			uint64_t timeout_ms = UINT64_MAX;
+			if(ctrl->session->rudp && ctrl->heartbeat_rep_last_ms)
+			{
+				uint64_t since_ms = chiaki_time_now_monotonic_ms() - ctrl->heartbeat_rep_last_ms;
+				timeout_ms = since_ms < CTRL_RUDP_HEARTBEAT_REP_INTERVAL_MS ? CTRL_RUDP_HEARTBEAT_REP_INTERVAL_MS - since_ms : 0;
+			}
 			chiaki_stop_pipe_reset(&ctrl->notif_pipe);
 			chiaki_mutex_unlock(&ctrl->notif_mutex);
 			if(ctrl->session->rudp)
-				err = chiaki_rudp_stop_pipe_select_single(ctrl->session->rudp, &ctrl->notif_pipe, UINT64_MAX);
+				err = chiaki_rudp_stop_pipe_select_single(ctrl->session->rudp, &ctrl->notif_pipe, timeout_ms);
 			else
-				err = chiaki_stop_pipe_select_single(&ctrl->notif_pipe, ctrl->sock, false, UINT64_MAX);
+				err = chiaki_stop_pipe_select_single(&ctrl->notif_pipe, ctrl->sock, false, timeout_ms);
 			chiaki_mutex_lock(&ctrl->notif_mutex);
 		}
+
+		if(ctrl->session->rudp && ctrl->heartbeat_rep_last_ms && !ctrl->should_stop
+			&& chiaki_time_now_monotonic_ms() - ctrl->heartbeat_rep_last_ms >= CTRL_RUDP_HEARTBEAT_REP_INTERVAL_MS)
+		{
+			chiaki_mutex_unlock(&ctrl->notif_mutex);
+			ctrl_message_send(ctrl, CTRL_MESSAGE_TYPE_HEARTBEAT_REP, NULL, 0);
+			chiaki_mutex_lock(&ctrl->notif_mutex);
+			ctrl->heartbeat_rep_last_ms = chiaki_time_now_monotonic_ms();
+		}
+
+		if(err == CHIAKI_ERR_TIMEOUT)
+			continue;
 
 		if(err == CHIAKI_ERR_CANCELED)
 		{
@@ -514,27 +547,46 @@ static void *ctrl_thread_func(void *user)
 		CHIAKI_SSIZET_TYPE received = 0;
 		if(ctrl->session->rudp)
 		{
-			RudpMessage message;
+			RudpMessage message = { 0 };
 			uint16_t remote_counter = 0;
 			uint16_t ack_counter = 0;
 			err = chiaki_rudp_recv_only(ctrl->session->rudp, sizeof(ctrl->rudp_recv_buf) - ctrl->recv_buf_size, &message);
 			if(err != CHIAKI_ERR_SUCCESS)
 			{
-				CHIAKI_LOGE(ctrl->session->log, "Failed to receive Rudp ctrl packet");
-				ctrl_failed(ctrl, CHIAKI_QUIT_REASON_CTRL_UNKNOWN);
-				break;
+				chiaki_rudp_message_pointers_free(&message);
+				uint64_t now_ms = chiaki_time_now_monotonic_ms();
+				if(!rudp_error_since_ms)
+				{
+					CHIAKI_LOGW(ctrl->session->log, "Failed to receive Rudp ctrl packet, skipping it");
+					rudp_error_since_ms = now_ms;
+					continue;
+				}
+				if(now_ms - rudp_error_since_ms >= CTRL_RUDP_ERROR_LIMIT_MS)
+				{
+					CHIAKI_LOGE(ctrl->session->log, "Failed to receive Rudp ctrl packets for %d ms, giving up", CTRL_RUDP_ERROR_LIMIT_MS);
+					ctrl_failed(ctrl, CHIAKI_QUIT_REASON_CTRL_UNKNOWN);
+					break;
+				}
+				// a socket stuck in an error state stays readable and logs every failed receive, so
+				// pause between repeated errors instead of spinning; a message to send or a stop
+				// request still wakes the loop at once
+				chiaki_mutex_unlock(&ctrl->notif_mutex);
+				chiaki_stop_pipe_sleep(&ctrl->notif_pipe, CTRL_RUDP_ERROR_RETRY_MS);
+				chiaki_mutex_lock(&ctrl->notif_mutex);
+				continue;
 			}
-			if(message.data_size < 4)
-			{
-				CHIAKI_LOGE(ctrl->session->log, "Rudp ctrl message response too small");
-				chiaki_rudp_print_message(ctrl->session->rudp, &message);
-				ctrl_failed(ctrl, CHIAKI_QUIT_REASON_CTRL_UNKNOWN);
-				break;
-			}
+			rudp_error_since_ms = 0;
 			remote_counter = message.remote_counter;
 			while(true)
 			{
-				switch(message.subtype) // wrong but works ...
+				// Every frame of a packet is checked on its own: one carrying less than the
+				// 2 byte counter and 2 byte ack counter is skipped.
+				if(message.data_size < 4 && message.subtype != 0xC0)
+				{
+					CHIAKI_LOGW(ctrl->session->log, "Rudp ctrl frame too small, skipping it");
+					chiaki_rudp_print_message(ctrl->session->rudp, &message);
+				}
+				else switch(message.subtype) // wrong but works ...
 				{
 					case 0x12:
 					case 0x26:
@@ -545,7 +597,7 @@ static void *ctrl_thread_func(void *user)
 						chiaki_rudp_send_ack_message(ctrl->session->rudp, remote_counter);
 						int offset = rudp_packet_type_data_offset(message.subtype);
 						// ctrl message header is 8 bytes
-						if((message.data_size - offset) < 8)
+						if(message.data_size < (size_t)offset + 8)
 							break;
 						// check if message is ctrl message by making sure the payload size (size of message - 8 byte header is correct)
 						uint32_t ctrl_payload_size = ntohl(*(uint32_t*)(message.data + offset));
@@ -565,12 +617,11 @@ static void *ctrl_thread_func(void *user)
 						break;
 					default:
 						CHIAKI_LOGI(ctrl->session->log, "Received message of unknown type: 0x%04x", message.type);
-						chiaki_rudp_ack_packet(ctrl->session->rudp, ack_counter);
+						// no ack counter is read from an unknown frame, so it retires none of our packets
 						chiaki_rudp_send_ack_message(ctrl->session->rudp, remote_counter);
-						// we already checked before if data size was at least 4
 						int offset2 = 4;
 						// ctrl message header is 8 bytes
-						if((message.data_size - offset2) < 8)
+						if(message.data_size < (size_t)offset2 + 8)
 							break;
 						uint32_t ctrl_payload_size2 = ntohl(*(uint32_t*)(message.data + offset2));
 						if((message.data_size - offset2 - 8) == ctrl_payload_size2)
@@ -638,7 +689,8 @@ static ChiakiErrorCode ctrl_message_send(ChiakiCtrl *ctrl, uint16_t type, const 
 
 	CHIAKI_LOGV(ctrl->session->log, "Ctrl sending message type %x, size %llx\n",
 			(unsigned int)type, (unsigned long long)payload_size);
-	if(payload)
+	// The login PIN reply carries the PIN in plain text, so keep it out of even verbose logs
+	if(payload && type != CTRL_MESSAGE_TYPE_LOGIN_PIN_REP)
 		chiaki_log_hexdump(ctrl->session->log, CHIAKI_LOG_VERBOSE, payload, payload_size);
 
 	uint8_t *enc = NULL;
@@ -812,7 +864,10 @@ static void ctrl_message_received(ChiakiCtrl *ctrl, uint16_t msg_type, uint8_t *
 	{
 		case CTRL_MESSAGE_TYPE_SESSION_ID:
 			ctrl_message_received_session_id(ctrl, payload, payload_size);
-			ctrl_enable_features(ctrl);
+			// P5M: no caminho rapido (patch 0054) os recursos ja foram ligados
+			// no login; liga-los de novo duplicaria as mensagens.
+			if(!ctrl->p5m_features_sent)
+				ctrl_enable_features(ctrl);
 			break;
 		case CTRL_MESSAGE_TYPE_HEARTBEAT_REQ:
 			ctrl_message_received_heartbeat_req(ctrl, payload, payload_size);
@@ -945,6 +1000,7 @@ static void ctrl_message_received_heartbeat_req(ChiakiCtrl *ctrl, uint8_t *paylo
 
 	CHIAKI_LOGI(ctrl->session->log, "Ctrl received Heartbeat, sending reply");
 	ctrl_message_send(ctrl, CTRL_MESSAGE_TYPE_HEARTBEAT_REP, NULL, 0);
+	ctrl->heartbeat_rep_last_ms = chiaki_time_now_monotonic_ms();
 }
 
 static void ctrl_message_received_switch_to_stream_connection(ChiakiCtrl *ctrl, uint8_t *payload, size_t payload_size)
@@ -1026,6 +1082,19 @@ static void ctrl_message_received_login(ChiakiCtrl *ctrl, uint8_t *payload, size
 		case CTRL_LOGIN_STATE_SUCCESS:
 			CHIAKI_LOGI(ctrl->session->log, "Ctrl received Login message: success");
 			ctrl->login_pin_requested = false;
+			// P5M (patch 0054): na LAN o PS5 responde "InvalidSessionId" sempre
+			// 2,0 s depois do login (medido em 18/11/2026: 1,910, 1,995 e
+			// 1,996 s), e o chiaki so liga os recursos (DualSense, microfone,
+			// telas) e segue com o id reserva depois disso. Aqui os dois
+			// acontecem ja no login. Pela PSN o id do console vale e a espera
+			// continua.
+			if(!ctrl->session->holepunch_session && !ctrl->p5m_features_sent)
+			{
+				CHIAKI_LOGW(ctrl->session->log, "P5M: fast start, features and fallback session id right after login");
+				ctrl->p5m_features_sent = true;
+				ctrl_enable_features(ctrl);
+				ctrl_message_set_fallback_session_id(ctrl);
+			}
 			break;
 		case CTRL_LOGIN_STATE_PIN_INCORRECT:
 			CHIAKI_LOGI(ctrl->session->log, "Ctrl received Login message: PIN incorrect");
@@ -1120,7 +1189,34 @@ typedef struct ctrl_response_t
 	uint8_t rp_server_type[0x10];
 	bool rp_prohibit;
 	bool success;
+	// P5M: o que o PS5 diz de si quando o pedido leva RP-ReqMoreInfo (ver
+	// p5m_ctrl_mais_info). Texto cru, so para o diario.
+	char p5m_extras[384];
 } CtrlResponse;
+
+/*
+ * P5M: cabecalhos que o app oficial (9.5.0) manda ao PS5 e o chiaki nao.
+ *
+ * RP-PadProcNo e sempre 3 no oficial (e desde a dev.244 sai sempre daqui
+ * tambem); RP-ReqMoreInfo e 1 (0x1001 so no modo
+ * GCM, que nao usamos). Em troca o console responderia com a qualidade do
+ * Wi-Fi dele (RP-Rssi-Dbm/Percent), o tipo do aparelho (RP-Device), o botao
+ * de confirmar (RP-Enterkey) e um RP-Vmode de sentido ainda desconhecido.
+ * Desligado por padrao: e uma sonda, ligada no Diagnostico.
+ */
+static bool p5m_ctrl_mais_info(ChiakiSession *session)
+{
+	return chiaki_target_is_ps5(session->target) && p5m_sonda("p5m_probe_ctrl_more_info") > 0;
+}
+
+static void p5m_guardar_extra(CtrlResponse *response, const char *chave, const char *valor)
+{
+	size_t usado = strlen(response->p5m_extras);
+	if(usado + 4 >= sizeof(response->p5m_extras))
+		return;
+	snprintf(response->p5m_extras + usado, sizeof(response->p5m_extras) - usado,
+			"%s%s=%s", usado ? ", " : "", chave, valor);
+}
 
 static void parse_ctrl_response(CtrlResponse *response, ChiakiHttpResponse *http_response)
 {
@@ -1150,6 +1246,17 @@ static void parse_ctrl_response(CtrlResponse *response, ChiakiHttpResponse *http
 		}
 		else if(strcmp(header->key, "RP-Prohibit") == 0)
 			response->rp_prohibit = atoi(header->value) == 1;
+		else if(strcmp(header->key, "RP-Rssi-Dbm") == 0
+				|| strcmp(header->key, "RP-Rssi-Percent") == 0
+				|| strcmp(header->key, "RP-Device") == 0
+				|| strcmp(header->key, "RP-Enterkey") == 0
+				|| strcmp(header->key, "RP-Vmode") == 0
+				|| strcmp(header->key, "RP-ReqMoreInfo") == 0)
+			p5m_guardar_extra(response, header->key + 3, header->value);
+		else if(strncmp(header->key, "RP-", 3) == 0 && strcmp(header->key, "RP-Server-IPv4") != 0)
+			// Cabecalho que nem o chiaki nem a lista acima conhecem: so o nome,
+			// o valor pode ser cifrado ou pessoal. O IPv4 fica de fora de tudo.
+			p5m_guardar_extra(response, header->key + 3, "?");
 	}
 }
 
@@ -1286,6 +1393,7 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 			"RP-ConPath: 1\r\n"
 			"%s%s%s"
 			"%s%s%s"
+			"%s"
 			"\r\n";
 
 	const char *path;
@@ -1297,7 +1405,9 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 		path = "/sie/ps4/rp/sess/ctrl";
 	const char *rp_version = chiaki_rp_version_string(session->target);
 	int port = session->holepunch_session ? chiaki_get_ps_ctrl_port(session->holepunch_session) : SESSION_CTRL_PORT;
-	char send_buf[512];
+	bool mais_info = p5m_ctrl_mais_info(session);
+	// P5M: 1024 em vez de 512, porque a sonda acrescenta cabecalhos ao pedido.
+	char send_buf[1024];
 	int request_len = snprintf(send_buf, sizeof(send_buf), request_fmt,
 			path, session->connect_info.hostname, port, auth_b64,
 			rp_version ? rp_version : "", did_b64, ostype_b64,
@@ -1306,7 +1416,13 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 			have_bitrate ? "\r\n" : "",
 			have_streaming_type ? "RP-StreamingType: " : "",
 			have_streaming_type ? streaming_type_b64 : "",
-			have_streaming_type ? "\r\n" : "");
+			have_streaming_type ? "\r\n" : "",
+			// P5M (dev.244): RP-PadProcNo vai sempre ao PS5, como no oficial e no
+			// chiaki-ng desde 27ab96fd: sem ele o console manda alguns efeitos de
+			// gatilho adaptativo (o arco do L2 no Saros) num formato que o controle
+			// nao aplica. Na sonda, so o RP-ReqMoreInfo continua opcional.
+			!chiaki_target_is_ps5(session->target) ? ""
+				: mais_info ? "RP-PadProcNo: 3\r\nRP-ReqMoreInfo: 1\r\n" : "RP-PadProcNo: 3\r\n");
 	if(request_len < 0 || request_len >= sizeof(send_buf))
 		goto error;
 
@@ -1320,7 +1436,9 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 	}
 
 	bool ctrl_request_retry = false;
-	char buf[512];
+	// P5M: a resposta cresce com a sonda de RP-ReqMoreInfo; um cabecalho que
+	// nao coubesse aqui derrubaria a sessao inteira.
+	char buf[1024];
 	size_t header_size;
 	size_t received_size;
 
@@ -1420,6 +1538,10 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 		goto error;
 	}
 	chiaki_http_response_fini(&http_response);
+	if(mais_info || response.p5m_extras[0])
+		CHIAKI_LOGE(session->log, "P5M: ctrl response extras (more info %s): %s",
+				mais_info ? "asked" : "not asked",
+				response.p5m_extras[0] ? response.p5m_extras : "none");
 
 	if(response.server_type_valid)
 	{
@@ -1468,6 +1590,14 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
 
 	// if we already got more data than the header, put the rest in the buffer.
 	ctrl->recv_buf_size = received_size - header_size;
+	if(ctrl->recv_buf_size > sizeof(ctrl->recv_buf))
+	{
+		// P5M: com o buf de 1024 a sobra pode passar do recv_buf (512).
+		CHIAKI_LOGE(session->log, "P5M: ctrl got %zu bytes after the header, more than the %zu it can keep",
+				(size_t)ctrl->recv_buf_size, sizeof(ctrl->recv_buf));
+		err = CHIAKI_ERR_BUF_TOO_SMALL;
+		goto error;
+	}
 	if(ctrl->recv_buf_size > 0)
 		memcpy(ctrl->recv_buf, buf + header_size, ctrl->recv_buf_size);
 

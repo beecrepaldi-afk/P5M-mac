@@ -1,3 +1,4 @@
+#include "macAudioReserve.h"
 #include "macAudioRing.h"
 #include <cassert>
 #include <cmath>
@@ -5,6 +6,19 @@
 #include <array>
 
 int main() {
+    {
+        unsigned clean=0;
+        double goal=47.5;
+        for(int i=0;i<18;++i)
+            goal=p5m::audio::afterWindow(goal,8,37,true,clean);
+        assert(goal==40);
+        assert(p5m::audio::afterWindow(goal,8,20,true,clean)==40);
+        assert(p5m::audio::afterWindow(goal,8,20,false,clean)==40 && clean==0);
+        assert(p5m::audio::afterUnderrun(30,50.4)==55);
+        assert(p5m::audio::afterUnderrun(30,110)==30);
+        assert(p5m::audio::afterUnderrun(79,82)==80);
+    }
+
     MacAudioRing ring;
     ring.reset(8,2);
     const int16_t samples[]={32767,-32768,16384,-16384,8192,-8192,0,0};
@@ -53,26 +67,37 @@ int main() {
     ring.setTarget(2); assert(ring.pop(mono,1)==1);
     assert(output==1200/32768.f&&ring.trimmedFrames()==0);
     ring.clear(); ring.pop(mono,1);
+    // Reduzir o alvo não transforma a janela anterior em excesso persistente.
+    ring.reset(32,1); ring.setTarget(16); ring.setTrimSlack(4);
+    assert(ring.push(ramp,16));
+    for(int i=0;i<199;++i) {
+        assert(ring.pop(mono,1)==1);
+        assert(ring.push(ramp,1));
+    }
+    ring.setTarget(4);
+    assert(ring.pop(mono,1)==1 && ring.trimmedFrames()==0);
     // Corte excepcional mistura as duas posições com coeficientes idênticos.
-    ring.reset(32,2); ring.setTarget(4); ring.setTrimSlack(4); ring.setFadeFrames(4);
-    int16_t stereo[32]; for(int i=0;i<16;i++) { stereo[2*i]=int16_t(1000+i*100); stereo[2*i+1]=-stereo[2*i]; }
+    ring.reset(96,2); ring.setTarget(4); ring.setTrimSlack(4); ring.setFadeFrames(4);
+    int16_t stereo[2*80]{}; for(int i=0;i<16;i++) { stereo[2*i]=int16_t(1000+i*100); stereo[2*i+1]=-stereo[2*i]; }
+    // Excesso acima de 8 vezes a folga efetiva (até 8 frames).
+    std::copy_n(stereo+24,8,stereo+152);
     assert(ring.push(stereo,4)); assert(ring.pop(planes,4)==4); // fade inicial
     assert(left[0]==1000/32768.f*0.25f&&left[3]==1300/32768.f);
-    assert(ring.push(stereo,16)); assert(ring.pop(planes,4)==4);
-    assert(ring.trimmedFrames()==12);
+    assert(ring.push(stereo,80)); assert(ring.pop(planes,4)==4);
+    assert(ring.trimmedFrames()==76);
     for(int i=0;i<4;i++) {
         float t=float(i+1)/4;
-        float expected=(float(stereo[2*i])+(float(stereo[2*(i+12)])-stereo[2*i])*t)/32768.f;
+        float expected=(float(stereo[2*i])+(float(stereo[2*(i+76)])-stereo[2*i])*t)/32768.f;
         assert(std::fabs(left[i]-expected)<1e-7f&&right[i]==-left[i]);
     }
     // Crossfade atravessa callbacks menores que 1 ms sem ler slots liberados.
-    ring.reset(32,2); ring.setTarget(4); ring.setTrimSlack(4); ring.setFadeFrames(4);
+    ring.reset(96,2); ring.setTarget(4); ring.setTrimSlack(4); ring.setFadeFrames(4);
     assert(ring.push(stereo,4)); assert(ring.pop(planes,4)==4);
-    assert(ring.push(stereo,16)); assert(ring.pop(planes,2)==2);
+    assert(ring.push(stereo,80)); assert(ring.pop(planes,2)==2);
     assert(ring.pop(planes,2)==2);
     for(int i=0;i<2;i++) {
         int f=i+2; float t=float(f+1)/4;
-        float expected=(float(stereo[2*f])+(float(stereo[2*(f+12)])-stereo[2*f])*t)/32768.f;
+        float expected=(float(stereo[2*f])+(float(stereo[2*(f+76)])-stereo[2*f])*t)/32768.f;
         assert(std::fabs(left[i]-expected)<1e-7f&&right[i]==-left[i]);
     }
     // Dry parcial termina em zero; refill começa suave e só conta um evento.

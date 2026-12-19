@@ -50,6 +50,8 @@ set(SOURCE_FILES
 	src/qmlcontroller.cpp
 	include/qmlsettings.h
 	src/qmlsettings.cpp
+	include/p5mlanguage.h
+	src/p5mlanguage.cpp
 	include/qmlsvgprovider.h
 	src/qmlsvgprovider.cpp
 	include/systemdinhibit.h
@@ -84,6 +86,8 @@ if(APPLE)
 		src/metalrenderer.mm
 		include/macControllerGestures.h
 		src/macControllerGestures.mm
+		include/macControllerPower.h
+		src/macControllerPower.mm
 		include/macStreamActivity.h
 		src/macStreamActivity.mm
 		include/macDualSenseBluetooth.h
@@ -105,6 +109,15 @@ add_executable(chiaki WIN32
 		${SOURCE_FILES}
 )
 target_include_directories(chiaki PRIVATE include)
+
+# P5M: interface translations (gui/i18n/*.ts), compiled to .qm and embedded
+# under :/i18n. Refresh the .ts files after changing texts with:
+#   lupdate gui/src gui/include -extensions qml,cpp,mm,h -ts gui/i18n/*.ts
+find_package(Qt6 REQUIRED COMPONENTS LinguistTools)
+qt_add_translations(chiaki
+	TS_FILES i18n/p5m_es.ts i18n/p5m_zh_CN.ts i18n/p5m_hi.ts
+	RESOURCE_PREFIX /i18n
+	LUPDATE_OPTIONS -no-obsolete)
 
 if(APPLE)
     find_program(P5M_XCRUN xcrun REQUIRED)
@@ -217,11 +230,11 @@ if(NOT CHIAKI_ENABLE_FFMPEG_DECODER)
 endif()
 if(APPLE)
 	target_link_libraries(chiaki "-framework AudioToolbox" "-framework CoreAudio" "-framework AVFoundation" "-framework IOKit"
-		"-framework AppKit" "-framework Metal" "-framework MetalFX" "-framework QuartzCore" "-framework CoreVideo" "-framework GameController" "-framework CoreHaptics" "-framework SystemConfiguration")
+		"-framework AppKit" "-framework Metal" "-framework MetalFX" "-framework QuartzCore" "-framework CoreVideo" "-framework GameController" "-framework CoreHaptics" "-framework IOBluetooth" "-framework SystemConfiguration")
 endif()
 
 if(APPLE)
-    set(P5M_MAC_VERSION "0.1.0-beta.4" CACHE STRING "P5M macOS release version")
+    set(P5M_MAC_VERSION "0.1.0-beta.5" CACHE STRING "P5M macOS release version")
     set(P5M_BUNDLE_NAME "P5M")
     set(P5M_BUNDLE_ID "io.github.beecrepaldi-afk.p5m.mac")
     set(P5M_BUNDLE_VERSION "0.1.0")
@@ -255,5 +268,19 @@ if(APPLE)
     find_library(P5M_STATE_REPORTING_FRAMEWORK StateReporting)
     if(P5M_STATE_REPORTING_FRAMEWORK)
         target_link_options(chiaki PRIVATE "SHELL:-weak_framework StateReporting")
+    endif()
+endif()
+
+# P5M bench: the app's decoder and Metal renderer fed by a recorded stream,
+# no console needed (tools/bench). Not part of the normal build:
+#   cmake --build build-mac --target p5m-bench
+if(APPLE)
+    add_executable(p5m-bench EXCLUDE_FROM_ALL ../tools/bench/p5m_bench.mm src/metalrenderer.mm)
+    set_source_files_properties(../tools/bench/p5m_bench.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_include_directories(p5m-bench PRIVATE include)
+    target_link_libraries(p5m-bench chiaki-lib Qt::Core Qt::Gui Qt::Quick
+        "-framework AppKit" "-framework Metal" "-framework MetalFX" "-framework QuartzCore" "-framework CoreVideo")
+    if(P5M_STATE_REPORTING_FRAMEWORK)
+        target_link_options(p5m-bench PRIVATE "SHELL:-weak_framework StateReporting")
     endif()
 endif()

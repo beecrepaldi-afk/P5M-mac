@@ -58,11 +58,10 @@ int main(void)
 
     valid_header(&decoder, &sink, &state, 1);
     valid_header(&decoder, &sink, &state, 2);
-    const uint8_t invalid_channels[] = {0, 6, 8};
-    for(size_t i = 0; i < sizeof(invalid_channels); i++)
+    // Zero canais é recusado.
     {
         ChiakiAudioHeader header;
-        chiaki_audio_header_set(&header, invalid_channels[i], 16, 48000, 480);
+        chiaki_audio_header_set(&header, 0, 16, 48000, 480);
         const unsigned previous_settings = state.settings_calls;
         const unsigned previous_frames = state.frame_calls;
         sink.header_cb(&header, sink.user);
@@ -73,8 +72,26 @@ int main(void)
         // Um cabeçalho recusado não deve inutilizar a próxima sessão estéreo.
         valid_header(&decoder, &sink, &state, 2);
     }
-    CHECK(state.settings_calls == 5 && state.frame_calls == 5);
+    // 5.1 e 7.1 são aceitos, mas o decodificador multistream só nasce no
+    // primeiro pacote real; até lá nada sai.
+    const uint8_t surround_channels[] = {6, 8};
+    for(size_t i = 0; i < sizeof(surround_channels); i++)
+    {
+        ChiakiAudioHeader header;
+        chiaki_audio_header_set(&header, surround_channels[i], 16, 48000, 480);
+        const unsigned previous_settings = state.settings_calls;
+        const unsigned previous_frames = state.frame_calls;
+        sink.header_cb(&header, sink.user);
+        CHECK(decoder.opus_decoder == NULL && decoder.ms_pending);
+        CHECK(state.settings_calls == previous_settings + 1);
+        CHECK(state.channels == surround_channels[i]);
+        sink.frame_cb(NULL, 0, sink.user);
+        CHECK(state.frame_calls == previous_frames);
+        valid_header(&decoder, &sink, &state, 2);
+        CHECK(!decoder.ms_pending);
+    }
+    CHECK(state.settings_calls == 7 && state.frame_calls == 5);
     chiaki_opus_decoder_fini(&decoder);
-    puts("Audio decoder header rejection and stereo recovery passed.");
+    puts("Audio decoder header handling and stereo recovery passed.");
     return 0;
 }

@@ -5,6 +5,27 @@
 #define CHECK(condition) do { if(!(condition)) { std::fprintf(stderr, "HID async assertion failed on line %d\n", __LINE__); return 1; } } while(0)
 int main()
 {
+    {
+        MacHidAsyncReports<1, 142> link;
+        auto *first = link.acquire(0);
+        uint64_t now = 100;
+        auto clock = [&] { return now; };
+        unsigned calls = 0;
+        CHECK(link.waitForSlot(110, clock, [&](uint64_t remaining) {
+            ++calls;
+            now += 2;
+            if(remaining == 8) link.complete(*first, now, true);
+            return true;
+        }));
+        CHECK(calls == 2 && now == 104 && !link.inFlight());
+        CHECK(link.acquire(now));
+        CHECK(!link.waitForSlot(110, clock, [&](uint64_t remaining) {
+            now += remaining;
+            return true;
+        }));
+        CHECK(now == 110 && link.inFlight() == 1);
+        CHECK(!link.waitForSlot(120, clock, [](uint64_t) { return false; }));
+    }
     using Pool = MacHidAsyncReports<4, 142>;
     auto pool = std::make_unique<Pool>();
     auto *a = pool->acquire(10), *b = pool->acquire(20), *c = pool->acquire(30), *d = pool->acquire(40);

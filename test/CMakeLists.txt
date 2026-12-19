@@ -78,6 +78,11 @@ if(APPLE AND CHIAKI_ENABLE_GUI)
 endif()
 
 if(APPLE AND CHIAKI_ENABLE_GUI)
+    add_executable(p5m-stream-metrics test_p5m_stream_metrics.c)
+    target_link_libraries(p5m-stream-metrics chiaki-lib)
+    target_compile_options(p5m-stream-metrics PRIVATE -UNDEBUG)
+    add_test(NAME mac-stream-metrics COMMAND p5m-stream-metrics)
+
     add_executable(p5m-mac-audio-ring test_p5m_mac_audio_ring.cpp)
     target_include_directories(p5m-mac-audio-ring PRIVATE ../gui/include)
     target_compile_features(p5m-mac-audio-ring PRIVATE cxx_std_17)

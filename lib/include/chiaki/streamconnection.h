@@ -86,9 +86,12 @@ typedef struct chiaki_stream_connection_t
 	bool state_failed;
 	bool should_stop;
 	bool remote_disconnected;
+	bool p5m_video_paused; // P5M: PAUSEMODE VIDEO sent and not yet undone
 	char *remote_disconnect_reason;
 
 	double measured_bitrate;
+
+	double p5m_received_peak_mbps; // P5M: highest received rate this session (bitrate learning)
 } ChiakiStreamConnection;
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnection *stream_connection, ChiakiSession *session, double packet_loss_max);
@@ -107,6 +110,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_stop(ChiakiStreamConnecti
 
 CHIAKI_EXPORT ChiakiErrorCode stream_connection_send_corrupt_frame(ChiakiStreamConnection *stream_connection, ChiakiSeqNum16 start, ChiakiSeqNum16 end);
 CHIAKI_EXPORT ChiakiErrorCode stream_connection_send_idr_request(ChiakiStreamConnection *stream_connection);
+
+/**
+ * P5M: ask the console to stop (paused = true) or resume sending video, the
+ * session and the sound staying up. Resuming drops pictures until a key
+ * frame arrives and asks for one, so nothing is decoded without its reference.
+ */
+CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_set_video_paused(ChiakiStreamConnection *stream_connection, bool paused);
 
 #ifdef __cplusplus
 }

@@ -24,6 +24,10 @@ static void *congestion_control_thread_func(void *user)
 		chiaki_packet_stats_get(control->stats, true, &received, &lost);
 		ChiakiTakionCongestionPacket packet = { 0 };
 		uint64_t total = received + lost;
+		// P5M: like the official client, report only after something arrived
+		// (a paused or silent stream sends no zero reports).
+		if(total == 0)
+			continue;
 		control->total_received += received;
 		control->total_lost += lost;
 		control->packet_loss = total > 0 ? (double)lost / total : 0;
@@ -39,6 +43,22 @@ static void *congestion_control_thread_func(void *user)
 		CHIAKI_LOGV(control->takion->log, "Sending Congestion Control Packet, received: %u, lost: %u",
 			(unsigned int)packet.received, (unsigned int)packet.lost);
 		chiaki_takion_send_congestion(control->takion, &packet);
+		// P5M diary: what the PS5 was told over the last ~10 s.
+		static __thread uint64_t win_rx = 0, win_lost = 0, win_measured_lost = 0;
+		static __thread unsigned win_n = 0;
+		win_rx += packet.received;
+		win_lost += packet.lost;
+		win_measured_lost += (uint64_t)(control->packet_loss * total + 0.5);
+		if(++win_n >= 50)
+		{
+			CHIAKI_LOGI(control->takion->log, "[cc] 10s: reported received %llu, lost %llu (%.2f%%; measured %.2f%%, cap %.1f%%)",
+				(unsigned long long)win_rx, (unsigned long long)win_lost,
+				win_rx + win_lost ? 100.0 * win_lost / (win_rx + win_lost) : 0.0,
+				win_rx + win_lost ? 100.0 * win_measured_lost / (win_rx + win_lost) : 0.0,
+				control->packet_loss_max * 100.0);
+			win_rx = win_lost = win_measured_lost = 0;
+			win_n = 0;
+		}
 	}
 
 	chiaki_bool_pred_cond_unlock(&control->stop_cond);

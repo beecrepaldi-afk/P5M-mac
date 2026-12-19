@@ -39,6 +39,8 @@ message TakionMessage {
         TAKIONPROTOCOLREQUEST = 31;
         TAKIONPROTOCOLREQUESTACK = 32;
         AUDIOSTATE = 33;
+        PAUSEMODE = 34; // P5M: layout from the official app's descriptor (probe 14/10)
+        METRICSOVERLAY = 35; // P5M: same descriptor (RE round 11)
     }
     
     optional BigPayload big_payload = 2;
@@ -72,6 +74,9 @@ message TakionMessage {
     optional TakionProtocolRequestPayload takion_protocol_request = 31;
     optional TakionProtocolRequestAckPayload takion_protocol_request_ack = 32;
     optional AudioStatePayload audio_state = 33;
+    optional PauseModePayload pause_state = 34;
+    optional StreamInfoAckPayload stream_info_ack_payload = 35;
+    optional MetricsOverlayPayload metrics_overlay_payload = 36;
 }
 
 message EventCode {
@@ -478,4 +483,66 @@ message AudioStatePayload {
     }
 
     optional bytes audio_state_data = 2;
+}
+
+// P5M: PAUSEMODE (TakionMessage type 34, field 34). "enabled" = true pauses
+// the stream part named by the state. Sent with VIDEO while the stream window
+// cannot be seen: the console stops sending pictures, sound goes on.
+message PauseModePayload {
+    required PauseModeState pause_mode_state = 1;
+    enum PauseModeState {
+        ALL = 0;
+        AUDIO = 1;
+        VIDEO = 2;
+        INPUT = 3;
+    }
+
+    required bool enabled = 2;
+}
+
+// P5M: from the official app's embedded descriptor (RE round 11, 18/12).
+// The client's streaminfo ack can carry the measured bandwidth (kbps) and loss.
+message StreamInfoAckPayload {
+    optional uint32 bandwidth = 1;
+    optional double loss = 2;
+}
+
+message LimitedMetricsOverlayPayload {
+    optional uint32 available_downstream_bandwidth_kbps = 1;
+    optional uint32 used_downstream_bandwidth_kbps = 2;
+    optional uint32 used_upstream_kbps = 3;
+    optional uint32 latest_round_trip_time_ms = 4;
+    optional float loss_pct = 5;
+    optional float upstream_loss_pct = 6;
+    optional uint32 gateway_rtt_us = 7;
+    optional uint32 audio_channels = 8;
+    optional string dynamic_range = 9;
+    optional string video_codec = 10;
+    optional uint32 width = 11;
+    optional uint32 height = 12;
+    optional uint32 corrupt_frame_count = 13;
+}
+
+message MetricsOverlayPayload {
+    optional LimitedMetricsOverlayPayload limited_metrics_overlay_payload = 1;
+    optional bytes developer_metrics_overlay_payload = 2; // a string with JSON in the official app
+}
+
+// P5M: ExtMessage (Takion packet type 14, v18+), from the official descriptor.
+// Client -> console only; sent by the official client on its metrics path.
+message RttPayload {
+    optional bool ping = 1;
+    optional uint32 entry_index = 2;
+    optional sint64 orig_send_timestamp_us = 3;
+}
+
+message ExtMessage {
+    enum PayloadType {
+        RTT = 0;
+        CLIENTMETRIC = 1;
+        WIFIMETRICS = 2;
+        CONGESTIONCONTROLCOORDINATOR = 3;
+    }
+    optional PayloadType type = 1;
+    optional RttPayload rtt_payload = 2;
 }

@@ -2,6 +2,8 @@
 
 #include "chiaki/feedback.h"
 #include <chiaki/takion.h>
+#include <chiaki/p5mlivestats.h>
+#include <stdatomic.h>
 #include <chiaki/congestioncontrol.h>
 #include <chiaki/random.h>
 #include <chiaki/gkcrypt.h>
@@ -12,6 +14,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <string.h>
+#include <stdlib.h>
 #include <assert.h>
 
 #ifdef __APPLE__
@@ -44,8 +47,19 @@
 
 #define TAKION_REORDER_QUEUE_SIZE_EXP 4 // => 16 entries
 #define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 6 // => 64 entries
-#define TAKION_AV_REORDER_TIMEOUT_US 16000 // ~1 frame at 60fps
-#define TAKION_SEND_BUFFER_SIZE 16
+#define TAKION_AV_REORDER_TIMEOUT_DEFAULT_US 16000 // ~1 frame at 60fps
+// P5M: the low latency mode waits less for a late packet on a good network.
+static _Atomic uint64_t p5m_av_reorder_timeout_us = TAKION_AV_REORDER_TIMEOUT_DEFAULT_US;
+#define TAKION_AV_REORDER_TIMEOUT_US ((uint64_t)atomic_load_explicit(&p5m_av_reorder_timeout_us, memory_order_relaxed))
+
+CHIAKI_EXPORT void chiaki_takion_set_av_reorder_timeout_us(uint64_t us)
+{
+	if(us < 1000)
+		us = 1000;
+	if(us > 50000)
+		us = 50000;
+	atomic_store(&p5m_av_reorder_timeout_us, us);
+}
 
 #define TAKION_POSTPONE_PACKETS_SIZE 32
 
@@ -56,6 +70,26 @@
 #define TAKION_EXPECT_TIMEOUT_MS 5000
 
 #define MAX_CONNECT_RESEND_TRIES 3
+
+// P5M: espera por tentativa de INIT_ACK/COOKIE_ACK. Com os 5 s do upstream a
+// retentativa nunca valia: a StreamConnection desiste do handshake inteiro em
+// 5 s, entao um INIT ou COOKIE perdido no Wi-Fi derrubava a conexao. Com 1 s,
+// a perda custa 1 s e as tres tentativas de cada passo cabem no prazo.
+#define P5M_TAKION_HANDSHAKE_TRY_MS 1000
+
+// P5M: silencio do console que encerra a sessao. Conectado, o PS5 manda video
+// sem parar (tela parada tambem); sem pacote nenhum por tudo isto, o Wi-Fi
+// caiu ou o console sumiu. Antes a sessao virava zumbi: imagem congelada, o
+// heartbeat saindo para sempre e nenhum QuitEvent.
+// The PS5 keeps a silent session for about 20 s (measured 18/12: 19 s of
+// silence resumed, 25 s did not). Giving up earlier only threw away streams
+// that would have come back, and the reconnect was refused ("in use") until
+// then anyway. When the console refuses our packets it is gone: 1.5 s.
+#define P5M_TAKION_SILENCE_MS 18000
+// With the console refusing our packets, 1.5 s of silence is enough: it closed
+// the session (measured: refusals start the moment it drops us).
+#define P5M_TAKION_REFUSED_SILENCE_MS 1500
+static _Thread_local bool p5m_refused = false;
 /**
  * Base type of Takion packets. Lower nibble of the first byte in datagrams.
  */
@@ -241,6 +275,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 		goto error_gkcrypt_local_mutex;
 	takion->tag_remote = 0;
 
+	takion->send_buffer_active = false;
+	ret = chiaki_mutex_init(&takion->send_buffer_active_mutex, false);
+	if(ret != CHIAKI_ERR_SUCCESS)
+		goto error_seq_num_local_mutex;
+
 	takion->enable_crypt = info->enable_crypt;
 	takion->postponed_packets = NULL;
 	takion->postponed_packets_size = 0;
@@ -254,7 +293,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(takion->log, "Takion failed to create stop pipe");
-		goto error_seq_num_local_mutex;
+		goto error_send_buffer_active_mutex;
 	}
 
 	if(sock)
@@ -584,6 +623,8 @@ error_sock:
 	}
 error_pipe:
 	chiaki_stop_pipe_fini(&takion->stop_pipe);
+error_send_buffer_active_mutex:
+	chiaki_mutex_fini(&takion->send_buffer_active_mutex);
 error_seq_num_local_mutex:
 	chiaki_mutex_fini(&takion->seq_num_local_mutex);
 error_gkcrypt_local_mutex:
@@ -596,6 +637,7 @@ CHIAKI_EXPORT void chiaki_takion_close(ChiakiTakion *takion)
 	chiaki_stop_pipe_stop(&takion->stop_pipe);
 	chiaki_thread_join(&takion->thread, NULL);
 	chiaki_stop_pipe_fini(&takion->stop_pipe);
+	chiaki_mutex_fini(&takion->send_buffer_active_mutex);
 	chiaki_mutex_fini(&takion->seq_num_local_mutex);
 	chiaki_mutex_fini(&takion->gkcrypt_local_mutex);
 }
@@ -626,8 +668,33 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_crypt_advance_key_pos(ChiakiTakion *
 	return CHIAKI_ERR_SUCCESS;
 }
 
+// P5M test hook: P5M_TEST_BLACKOUT=<start s>:<length s> drops every Takion
+// packet both ways for that window (counted from the first Takion receive in
+// the process), like a Wi-Fi outage. Off unless set.
+static bool p5m_blackout(void)
+{
+	static int state = -1;
+	static uint64_t base_ms = 0, from_ms = 0, to_ms = 0;
+	if(state < 0)
+	{
+		const char *e = getenv("P5M_TEST_BLACKOUT");
+		double a = 0, b = 0;
+		state = e && sscanf(e, "%lf:%lf", &a, &b) == 2 && b > 0;
+		from_ms = (uint64_t)(a * 1000);
+		to_ms = from_ms + (uint64_t)(b * 1000);
+	}
+	if(!state)
+		return false;
+	const uint64_t now = chiaki_time_now_monotonic_ms();
+	if(!base_ms)
+		base_ms = now;
+	return now - base_ms >= from_ms && now - base_ms < to_ms;
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_raw(ChiakiTakion *takion, const uint8_t *buf, size_t buf_size)
 {
+	if(p5m_blackout())
+		return CHIAKI_ERR_SUCCESS;
 	int r = send(takion->sock, buf, buf_size, 0);
 	if(r < 0)
 	{
@@ -727,7 +794,7 @@ static void takion_ext_header_read(ChiakiTakion *takion, const uint8_t *buf, siz
 
 	if(now_us - takion->ext_rx_window_start_us >= 10000000 && takion->ext_rx_count > 0)
 	{
-		CHIAKI_LOGI(takion->log, "[takion-v20] 10s: %llu packets, one-way delay variation avg %llu us, max %u us",
+		CHIAKI_LOGW(takion->log, "[takion-v20] 10s: %llu packets, one-way delay variation avg %llu us, max %u us",
 				(unsigned long long)takion->ext_rx_count,
 				(unsigned long long)(takion->ext_rx_abs_sum_us / takion->ext_rx_count),
 				takion->ext_rx_abs_max_us);
@@ -834,6 +901,29 @@ static ChiakiErrorCode takion_send_ext(ChiakiTakion *takion, uint8_t *buf, size_
 	return chiaki_takion_send_raw(takion, buf, buf_size);
 }
 
+/**
+ * Push into the send buffer unless the Takion thread has already finalized it.
+ * Takes ownership of buf.
+ */
+static ChiakiErrorCode takion_send_buffer_push(ChiakiTakion *takion, ChiakiSeqNum32 seq_num, uint8_t *buf, size_t buf_size)
+{
+	ChiakiErrorCode err = chiaki_mutex_lock(&takion->send_buffer_active_mutex);
+	if(err != CHIAKI_ERR_SUCCESS)
+	{
+		free(buf);
+		return err;
+	}
+	if(takion->send_buffer_active)
+		chiaki_takion_send_buffer_push(&takion->send_buffer, seq_num, buf, buf_size);
+	else
+	{
+		free(buf);
+		err = CHIAKI_ERR_DISCONNECTED;
+	}
+	chiaki_mutex_unlock(&takion->send_buffer_active_mutex);
+	return err;
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data(ChiakiTakion *takion, uint8_t chunk_flags, uint16_t channel, uint8_t *buf, size_t buf_size, ChiakiSeqNum32 *seq_num)
 {
 	// TODO: can we make this more memory-efficient?
@@ -875,7 +965,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data(ChiakiTakion *taki
 		return err;
 	}
 
-	chiaki_takion_send_buffer_push(&takion->send_buffer, seq_num_val, packet_buf, packet_size);
+	err = takion_send_buffer_push(takion, seq_num_val, packet_buf, packet_size);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
 
 	if(seq_num)
 		*seq_num = seq_num_val;
@@ -923,7 +1015,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data_cont(ChiakiTakion 
 		return err;
 	}
 
-	chiaki_takion_send_buffer_push(&takion->send_buffer, seq_num_val, packet_buf, packet_size);
+	err = takion_send_buffer_push(takion, seq_num_val, packet_buf, packet_size);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
 
 	if(seq_num)
 		*seq_num = seq_num_val;
@@ -1023,6 +1117,46 @@ beach:
 	return err;
 }
 
+// P5M probe (RE round 11): ExtMessage, Takion packet type 14. Layout from
+// ExtMessageHeader_18 (12 bytes after the type and ext bytes): GMAC 4,
+// key_pos 4 (BE), version 1 (=1), 0, flags 2 (BE, bit 0 = payload encrypted),
+// then the protobuf. Encrypted and MACed like the feedback packets.
+CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_p5m_send_ext_message(ChiakiTakion *takion, const uint8_t *payload, size_t payload_size)
+{
+	uint8_t buf[1 + CHIAKI_TAKION_EXT_HEADER_SIZE + 12 + 256];
+	size_t ext = takion->ext_size;
+	if(payload_size > 256)
+		return CHIAKI_ERR_BUF_TOO_SMALL;
+	size_t o = 1 + ext;
+	size_t buf_size = o + 12 + payload_size;
+	memset(buf, 0, o + 12);
+	buf[0] = 0x0e;
+	buf[o + 8] = 1;
+	buf[o + 11] = 1; // encrypted
+	memcpy(buf + o + 12, payload, payload_size);
+
+	ChiakiErrorCode err = chiaki_mutex_lock(&takion->gkcrypt_local_mutex);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
+	uint64_t key_pos;
+	err = chiaki_takion_crypt_advance_key_pos(takion, payload_size + CHIAKI_GKCRYPT_BLOCK_SIZE, &key_pos);
+	if(err != CHIAKI_ERR_SUCCESS)
+		goto beach;
+	err = chiaki_gkcrypt_encrypt(takion->gkcrypt_local, key_pos + CHIAKI_GKCRYPT_BLOCK_SIZE, buf + o + 12, payload_size);
+	if(err != CHIAKI_ERR_SUCCESS)
+		goto beach;
+	*((chiaki_unaligned_uint32_t *)(buf + o + 4)) = htonl((uint32_t)key_pos);
+	if(ext)
+		takion_ext_header_write(takion, buf);
+	err = chiaki_gkcrypt_gmac(takion->gkcrypt_local, key_pos, buf, buf_size, buf + o);
+	if(err != CHIAKI_ERR_SUCCESS)
+		goto beach;
+	chiaki_takion_send_raw(takion, buf, buf_size);
+beach:
+	chiaki_mutex_unlock(&takion->gkcrypt_local_mutex);
+	return err;
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_state(ChiakiTakion *takion, ChiakiSeqNum16 seq_num, ChiakiFeedbackState *feedback_state)
 {
 	uint8_t buf[0xc + CHIAKI_TAKION_EXT_HEADER_SIZE + CHIAKI_FEEDBACK_STATE_BUF_SIZE_MAX];
@@ -1030,7 +1164,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_state(ChiakiTakion *ta
 	buf[0] = TAKION_PACKET_TYPE_FEEDBACK_STATE;
 	memset(buf + 1, 0, ext);
 	*((chiaki_unaligned_uint16_t *)(buf + 1 + ext)) = htons(seq_num);
-	buf[3 + ext] = 0; // TODO
+	buf[3 + ext] = 0; // number of states in the packet less one
 	*((chiaki_unaligned_uint32_t *)(buf + 4 + ext)) = 0; // key pos
 	*((chiaki_unaligned_uint32_t *)(buf + 8 + ext)) = 0; // gmac
 	size_t buf_sz;
@@ -1101,7 +1235,7 @@ beach:
 	return err;
 }
 
-CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history(ChiakiTakion *takion, ChiakiSeqNum16 seq_num, uint8_t *payload, size_t payload_size)
+CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history(ChiakiTakion *takion, ChiakiSeqNum16 seq_num, uint8_t event_count, uint8_t *payload, size_t payload_size)
 {
 	size_t ext = takion->ext_size;
 	size_t buf_size = 0xc + ext + payload_size;
@@ -1111,7 +1245,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history(ChiakiTakion *
 	buf[0] = TAKION_PACKET_TYPE_FEEDBACK_HISTORY;
 	memset(buf + 1, 0, ext);
 	*((chiaki_unaligned_uint16_t *)(buf + 1 + ext)) = htons(seq_num);
-	buf[3 + ext] = 0; // TODO
+	// number of events in the payload less one: the console adds one back, so the full count
+	// would make it read past the payload and reject the packet
+	buf[3 + ext] = event_count ? event_count - 1 : 0;
 	*((chiaki_unaligned_uint32_t *)(buf + 4 + ext)) = 0; // key pos
 	*((chiaki_unaligned_uint32_t *)(buf + 8 + ext)) = 0; // gmac
 	memcpy(buf + 0xc + ext, payload, payload_size);
@@ -1312,7 +1448,7 @@ static void p5m_reorder_log(ChiakiTakion *takion, int64_t now)
 	if(now - p5m_reorder.window_start_us < 10000000)
 		return;
 	if(p5m_reorder.late || p5m_reorder.skips || p5m_reorder.fec_skips)
-		CHIAKI_LOGI(takion->log, "[reorder] 10s: waited for a late packet %u times (avg %.2f max %.1f ms), "
+		CHIAKI_LOGW(takion->log, "[reorder] 10s: waited for a late packet %u times (avg %.2f max %.1f ms), "
 				"gave up on a lost one %u times (%.1f ms held in total), went on at once (FEC fills it) %u times",
 				p5m_reorder.late, p5m_reorder.late ? p5m_reorder.late_sum_us / 1000.0 / p5m_reorder.late : 0.0,
 				p5m_reorder.late_max_us / 1000.0, p5m_reorder.skips, p5m_reorder.skip_sum_us / 1000.0, p5m_reorder.fec_skips);
@@ -1457,7 +1593,7 @@ static uint64_t takion_av_queues_next_timeout_ms(ChiakiTakion *takion)
 		if(head_wait_start_us == 0)
 			continue;
 
-		int64_t remaining_us = TAKION_AV_REORDER_TIMEOUT_US - (now - head_wait_start_us);
+		int64_t remaining_us = (int64_t)TAKION_AV_REORDER_TIMEOUT_US - ((int64_t)now - head_wait_start_us);
 		if(remaining_us <= 0)
 			return 0;
 
@@ -1494,8 +1630,11 @@ static void *takion_thread_func(void *user)
 	chiaki_reorder_queue_set_drop_cb(&takion->data_queue, takion_data_drop, takion);
 
 	// The send buffer size MUST be consistent with the acked seqnums array size in takion_handle_packet_message_data_ack()
-	if(chiaki_takion_send_buffer_init(&takion->send_buffer, takion, TAKION_SEND_BUFFER_SIZE) != CHIAKI_ERR_SUCCESS)
+	if(chiaki_takion_send_buffer_init(&takion->send_buffer, takion, CHIAKI_TAKION_SEND_BUFFER_SIZE) != CHIAKI_ERR_SUCCESS)
 		goto error_reoder_queue;
+	chiaki_mutex_lock(&takion->send_buffer_active_mutex);
+	takion->send_buffer_active = true;
+	chiaki_mutex_unlock(&takion->send_buffer_active_mutex);
 
 
 	if(takion->cb)
@@ -1505,6 +1644,7 @@ static void *takion_thread_func(void *user)
 		takion->cb(&event, takion->cb_user);
 	}
 
+	uint64_t p5m_ultimo_rx_ms = chiaki_time_now_monotonic_ms();
 	bool crypt_available = takion->gkcrypt_remote ? true : false;
 
 	while(true)
@@ -1559,6 +1699,10 @@ static void *takion_thread_func(void *user)
 			takion_av_queues_flush_with_timeout(takion);
 			continue;
 		}
+		// P5M: sem fila esperando, o prazo era infinito e o silencio nunca
+		// seria notado; com teto de 1 s o laco confere o relogio abaixo.
+		if(recv_timeout_ms > 1000)
+			recv_timeout_ms = 1000;
 		ChiakiErrorCode err = takion_recv(takion, buf, &received_size, recv_timeout_ms);
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
@@ -1566,10 +1710,19 @@ static void *takion_thread_func(void *user)
 			if(err == CHIAKI_ERR_TIMEOUT)
 			{
 				takion_av_queues_flush_with_timeout(takion);
+				const uint64_t p5m_silencio = chiaki_time_now_monotonic_ms() - p5m_ultimo_rx_ms;
+				if(p5m_silencio >= P5M_TAKION_SILENCE_MS || (p5m_refused && p5m_silencio >= P5M_TAKION_REFUSED_SILENCE_MS))
+				{
+					CHIAKI_LOGE(takion->log, "P5M: nothing from the console for %llu ms; the connection is lost",
+						(unsigned long long)p5m_silencio);
+					break;
+				}
 				continue;
 			}
 			break;
 		}
+		p5m_ultimo_rx_ms = chiaki_time_now_monotonic_ms();
+		p5m_refused = false;
 		uint8_t *resized_buf = realloc(buf, received_size);
 		if(!resized_buf)
 		{
@@ -1579,6 +1732,10 @@ static void *takion_thread_func(void *user)
 		takion_handle_packet(takion, resized_buf, received_size);
 	}
 
+	// Other threads (e.g. the heartbeat or an IDR request) may still send data, so stop them from using the send buffer first
+	chiaki_mutex_lock(&takion->send_buffer_active_mutex);
+	takion->send_buffer_active = false;
+	chiaki_mutex_unlock(&takion->send_buffer_active_mutex);
 	chiaki_takion_send_buffer_fini(&takion->send_buffer);
 
 	if(takion->video_queue_initialized)
@@ -1612,8 +1769,8 @@ beach:
 // reached the socket, SO_TIMESTAMP_MONOTONIC): how a video frame's packets
 // are spread, at what rate they come, the pauses between frames, and how
 // late our thread picks them up. One line every 10 s.
-static uint64_t p5m_rx_us;     // kernel arrival of the packet being handled
-static struct {
+static _Thread_local uint64_t p5m_rx_us;     // kernel arrival of the packet being handled
+static _Thread_local struct {
 	uint64_t window_start_us;
 	int32_t frame;
 	uint64_t first_us, last_us, bytes;
@@ -1659,6 +1816,11 @@ static void p5m_packets_note_video(ChiakiTakion *takion, ChiakiSeqNum16 frame_in
 				p5m_pk.rate_sum += p5m_pk.bytes * 8.0 / span; // Mbit/s
 				p5m_pk.rate_n++;
 			}
+			p5m_live_timing(P5M_LIVE_NET_SPAN, span);
+			p5m_live_count(P5M_LIVE_FRAMES_RECEIVED, 1);
+			p5m_live_bytes(p5m_pk.bytes);
+			if(t > p5m_pk.first_us)
+				p5m_live_timing(P5M_LIVE_NET_INTERVAL, t - p5m_pk.first_us);
 			if(t > p5m_pk.last_us)
 			{
 				const uint64_t inter = t - p5m_pk.last_us;
@@ -1693,7 +1855,7 @@ static void p5m_packets_note_video(ChiakiTakion *takion, ChiakiSeqNum16 frame_in
 	if(t - p5m_pk.window_start_us >= 10000000 && p5m_pk.frames)
 	{
 		const unsigned *h = p5m_pk.gap_hist;
-		CHIAKI_LOGI(takion->log, "[packets] 10s (kernel time): %u frames, span avg %.2f max %.1f ms, rate inside a frame %.1f Mbps; "
+		CHIAKI_LOGW(takion->log, "[packets] 10s (kernel time): %u frames, span avg %.2f max %.1f ms, rate inside a frame %.1f Mbps; "
 				"gaps inside a frame <.05ms %u, <.1 %u, <.25 %u, <.5 %u, <1 %u, <2 %u, <4 %u, more %u (max %.1f ms); "
 				"between frames avg %.2f max %.1f ms; picked up after avg %.3f max %.2f ms",
 				p5m_pk.frames, p5m_pk.span_sum_us / 1000.0 / p5m_pk.frames, p5m_pk.span_max_us / 1000.0,
@@ -1771,8 +1933,26 @@ static ChiakiErrorCode takion_recv(ChiakiTakion *takion, uint8_t *buf, size_t *b
 #else
 	CHIAKI_SSIZET_TYPE received_sz = recv(takion->sock, buf, *buf_size, 0);
 #endif
+	if(received_sz > 0 && p5m_blackout())
+		return CHIAKI_ERR_TIMEOUT;
 	if(received_sz <= 0)
 	{
+#ifndef _WIN32
+		// P5M: num socket UDP conectado, o ICMP de um pacote antigo volta como
+		// erro do recv (ECONNREFUSED; no Wi-Fi que oscila, as de rota). Nao e
+		// a conexao morta, como o 0013 ja tratou na RUDP: o laco segue, e o
+		// prazo de silencio decide se ela morreu de verdade.
+		if(received_sz < 0 && (errno == ECONNREFUSED || errno == EHOSTUNREACH
+				|| errno == ENETUNREACH || errno == ENETDOWN))
+		{
+			// ECONNREFUSED: the console answers but its port is closed, so the
+			// session is gone on its side (not a Wi-Fi blip). Noted for the loop.
+			if(errno == ECONNREFUSED)
+				p5m_refused = true;
+			CHIAKI_LOGW(takion->log, "P5M: Takion recv got a transient network error (%s); carrying on", strerror(errno));
+			return CHIAKI_ERR_TIMEOUT;
+		}
+#endif
 		if(received_sz < 0)
 			CHIAKI_LOGE(takion->log, "Takion recv failed: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
 		else
@@ -2020,7 +2200,7 @@ static void takion_handle_packet_message_data_ack(ChiakiTakion *takion, uint8_t 
 	CHIAKI_LOGV(takion->log, "Takion received data ack with cumulative_seq_num = %#x, a_rwnd = %#x, gap_ack_blocks_count = %#x, dup_tsns_count = %#x",
 			cumulative_seq_num, a_rwnd, gap_ack_blocks_count, dup_tsns_count);
 
-	ChiakiSeqNum32 acked_seq_nums[TAKION_SEND_BUFFER_SIZE];
+	ChiakiSeqNum32 acked_seq_nums[CHIAKI_TAKION_SEND_BUFFER_SIZE];
 	size_t acked_seq_nums_count = 0;
 	chiaki_takion_send_buffer_ack(&takion->send_buffer, cumulative_seq_num, acked_seq_nums, &acked_seq_nums_count);
 
@@ -2116,7 +2296,7 @@ static ChiakiErrorCode takion_recv_message_init_ack(ChiakiTakion *takion, Takion
 {
 	uint8_t message[1 + TAKION_MESSAGE_HEADER_SIZE + 0x10 + TAKION_COOKIE_SIZE];
 	size_t received_size = sizeof(message);
-	ChiakiErrorCode err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS);
+	ChiakiErrorCode err = takion_recv(takion, message, &received_size, P5M_TAKION_HANDSHAKE_TRY_MS);
 	if(err != CHIAKI_ERR_SUCCESS)
 		return err;
 
@@ -2163,14 +2343,14 @@ static ChiakiErrorCode takion_recv_message_cookie_ack(ChiakiTakion *takion)
 {
 	uint8_t message[1 + TAKION_MESSAGE_HEADER_SIZE];
 	size_t received_size = sizeof(message);
-	ChiakiErrorCode err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS);
+	ChiakiErrorCode err = takion_recv(takion, message, &received_size, P5M_TAKION_HANDSHAKE_TRY_MS);
 	if(err != CHIAKI_ERR_SUCCESS)
 		return err;
 
 	if(message[0xd] == TAKION_CHUNK_TYPE_INIT_ACK)
 	{
 		CHIAKI_LOGI(takion->log, "Received second init ack, looking for cookie ack in next message");
-		err = takion_recv(takion, message, &received_size, TAKION_EXPECT_TIMEOUT_MS);
+		err = takion_recv(takion, message, &received_size, P5M_TAKION_HANDSHAKE_TRY_MS);
 		if(err != CHIAKI_ERR_SUCCESS)
 			return err;
 	}
@@ -2211,6 +2391,21 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
 	// HHIxIIx
 	// buf ownership is taken by this function (freed on error or transferred to queue entry).
 	assert(base_type == TAKION_PACKET_TYPE_VIDEO || base_type == TAKION_PACKET_TYPE_AUDIO);
+	// P5M test hook: P5M_TEST_LOSS=<percent> drops that share of incoming
+	// audio/video packets at random, to exercise loss reporting and FEC.
+	{
+		static int loss_pct = -1;
+		if(loss_pct < 0)
+		{
+			const char *e = getenv("P5M_TEST_LOSS");
+			loss_pct = e ? atoi(e) : 0;
+		}
+		if(loss_pct > 0 && rand() % 1000 < loss_pct * 10)
+		{
+			free(buf);
+			return;
+		}
+	}
 	if((takion->disable_audio_video & CHIAKI_VIDEO_DISABLED) && (base_type == TAKION_PACKET_TYPE_VIDEO))
 	{
 		free(buf);

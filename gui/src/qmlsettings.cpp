@@ -1,4 +1,5 @@
 #include "qmlsettings.h"
+#include "p5mlanguage.h"
 #include "sessionlog.h"
 
 #include <QSet>
@@ -133,6 +134,28 @@ void QmlSettings::setHapticOverride(float override)
     emit hapticOverrideChanged();
 }
 
+bool QmlSettings::turnOffControllers() const
+{
+    return settings->GetTurnOffControllers();
+}
+
+void QmlSettings::setTurnOffControllers(bool off)
+{
+    settings->SetTurnOffControllers(off);
+    emit turnOffControllersChanged();
+}
+
+bool QmlSettings::checkUpdates() const
+{
+    return settings->GetCheckUpdates();
+}
+
+void QmlSettings::setCheckUpdates(bool check)
+{
+    settings->SetCheckUpdates(check);
+    emit checkUpdatesChanged();
+}
+
 int QmlSettings::macBluetoothHaptics() const
 {
     return settings->GetMacBluetoothHaptics();
@@ -262,7 +285,77 @@ bool QmlSettings::vSyncEnabled() const
 
 void QmlSettings::setVSyncEnabled(bool enabled)
 {
-    settings->SetVSyncEnabled(enabled);
+    // The old switch picks the matching latency mode.
+    settings->SetLatencyMode(enabled ? 0 : (settings->GetLatencyMode() == 0 ? 1 : settings->GetLatencyMode()));
+    emit vSyncEnabledChanged();
+}
+
+bool QmlSettings::metalFx() const
+{
+    return settings->GetMetalFxEnabled();
+}
+
+// Goes through the same signal as VSync: updateVSync() hands every
+// presentation setting to the Metal renderer.
+void QmlSettings::setMetalFx(bool on)
+{
+    settings->SetMetalFxEnabled(on);
+    emit vSyncEnabledChanged();
+}
+
+bool QmlSettings::frameGen() const
+{
+    return settings->GetFrameGenEnabled();
+}
+
+void QmlSettings::setFrameGen(bool on)
+{
+    settings->SetFrameGenEnabled(on);
+    emit vSyncEnabledChanged();
+}
+
+// P5M: 0 Automatic, 1 English, 2 Español, 3 中文, 4 हिन्दी (the settings row).
+static const char *const kLanguageCodes[] = { "auto", "en", "es", "zh_CN", "hi" };
+
+int QmlSettings::language() const
+{
+    const QString code = settings->GetLanguage();
+    for (int i = 0; i < 5; i++)
+        if (code == QLatin1String(kLanguageCodes[i]))
+            return i;
+    return 0;
+}
+
+void QmlSettings::setLanguage(int index)
+{
+    if (index < 0 || index > 4 || index == language())
+        return;
+    settings->SetLanguage(QString::fromLatin1(kLanguageCodes[index]));
+    // Installing the translator sends LanguageChange; the window then has
+    // the QML engine retranslate every qsTr in place.
+    p5mApplyLanguage(settings->GetLanguage());
+    emit languageChanged();
+}
+
+bool QmlSettings::highRefresh() const
+{
+    return settings->GetHighRefreshEnabled();
+}
+
+void QmlSettings::setHighRefresh(bool on)
+{
+    settings->SetHighRefreshEnabled(on);
+    emit vSyncEnabledChanged();
+}
+
+int QmlSettings::latencyMode() const
+{
+    return settings->GetLatencyMode();
+}
+
+void QmlSettings::setLatencyMode(int mode)
+{
+    settings->SetLatencyMode(mode);
     emit vSyncEnabledChanged();
 }
 
@@ -455,6 +548,17 @@ void QmlSettings::setBitrateRemotePS4(int bitrate)
 {
     settings->SetBitrateRemotePS4(bitrate);
     emit bitrateRemotePS4Changed();
+}
+
+int QmlSettings::bitrateAutoMode() const
+{
+    return settings->GetBitrateAutoMode();
+}
+
+void QmlSettings::setBitrateAutoMode(int mode)
+{
+    settings->SetBitrateAutoMode(mode);
+    emit bitrateAutoModeChanged();
 }
 
 int QmlSettings::bitrateLocalPS5() const
@@ -1943,6 +2047,8 @@ void QmlSettings::refreshAllKeys()
     emit vSyncEnabledChanged();
     emit hapticOverrideChanged();
     emit macBluetoothHapticsChanged();
+    emit checkUpdatesChanged();
+    emit turnOffControllersChanged();
     emit hdrOutputChanged();
     emit rumbleHapticsIntensityChanged();
     emit buttonsByPositionChanged();

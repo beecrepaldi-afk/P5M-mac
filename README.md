@@ -12,6 +12,12 @@ P5M grew out of chiaki-ng, the open-source project that brings the PS5 to other 
 
 **Even better on 120 Hz displays.** The PS5 streams 60 frames per second, but your screen decides when each one appears. A 120 Hz display — like the ProMotion screen on MacBook Pro or a high-refresh monitor — refreshes twice as often, so frames reach your eyes sooner. Frames that arrive a little late wait less, so motion stays smoother. On variable-refresh displays, P5M follows the screen's own rhythm and shows each frame as it arrives. And because the synced picture is already fast, you get a clean image with no tearing and low delay at the same time.
 
+**Past 100 Mbps.** The bitrate goes up to 250 Mbps. P5M tells the PS5 the bandwidth it may use, as Sony's own app does, and the encoder aims right at it. In demanding scenes we measured peaks of 200 Mbps at 60 fps with no lost packets. Above 250 the PS5's own encoder gives up.
+
+**Choose your latency.** Smooth is synced and tear-free. Low latency hides the tear line in the screen's blanking for about half the delay. Lowest shows each frame the moment it is ready, about 5 ms from frame to screen. For 30 fps games, frame generation replaces the PS5's repeated frames with predicted ones, at no extra latency.
+
+**Speaks your language.** English, Spanish, Simplified Chinese and Hindi, following your Mac's language.
+
 **At home in macOS.** Sound follows you when you switch headphones or speakers. Shortcuts and Siri can wake your console and connect without opening the app.
 
 **Measured, not guessed.** Every session keeps a diary with each frame's time to the screen, network packets and bandwidth. Every improvement is measured before it ships.

@@ -32,6 +32,8 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>P5M finds, wakes and streams from your PlayStation on your local network.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>P5M turns your DualSense off when a session ends, if you choose that in Settings.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>P5M uses your microphone only when you unmute it during Remote Play.</string>
 	<key>LSApplicationCategoryType</key>

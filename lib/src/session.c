@@ -25,10 +25,46 @@
 
 #include "utils.h"
 
+// P5M: em que passo esta a conexao pela PSN, para a tela de espera. Escrito
+// pela thread da conexao, lido pelo app (dlsym) a cada meio segundo: um int
+// alinhado, sem trava. 0 = parado; 1 PSN; 2 sessao criada; 3 console acordado,
+// furando o NAT do controle; 4 controle aberto; 5 furando o NAT dos dados;
+// 6 dados abertos.
+__attribute__((visibility("default"))) volatile int p5m_fase_conexao = 0;
+
 
 #define SESSION_PORT					9295
 
 #define SESSION_EXPECT_TIMEOUT_MS		5000
+
+// P5M: last network test that led to a working stream, per process.
+static struct
+{
+	bool valid, pending;
+	char host[256];
+	uint32_t mtu_in, mtu_out;
+	uint64_t rtt_us;
+	uint64_t time_ms;
+} p5m_senkusha_last;
+
+/** P5M: called by the stream connection once it streams (BANG received). */
+void p5m_senkusha_stream_up(void)
+{
+	if(p5m_senkusha_last.pending)
+	{
+		p5m_senkusha_last.pending = false;
+		p5m_senkusha_last.valid = true;
+	}
+	if(p5m_senkusha_last.valid)
+		p5m_senkusha_last.time_ms = chiaki_time_now_monotonic_ms();
+}
+
+/** P5M: forget it when a stream with it went wrong (MTU too big, etc.). */
+void p5m_senkusha_forget(void)
+{
+	p5m_senkusha_last.valid = false;
+	p5m_senkusha_last.pending = false;
+}
 
 #define SESSION_EXPECT_CTRL_START_MS    10000
 #define SESSION_EXPECT_CTRL_START_RUDP_MS 1500
@@ -473,7 +509,15 @@ static void *session_thread_func(void *arg)
 		memcpy(info.psn_account_id, session->connect_info.psn_account_id, CHIAKI_PSN_ACCOUNT_ID_SIZE);
 		info.rudp = session->rudp;
 		info.target = session->connect_info.ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10;
-		chiaki_regist_start(&regist, session->log, &info, regist_cb, session);
+		// P5M: sem o registro de pe, o stop e o fini abaixo rodavam sobre uma
+		// estrutura nunca iniciada -- join numa thread de lixo.
+		ChiakiErrorCode regist_err = chiaki_regist_start(&regist, session->log, &info, regist_cb, session);
+		if(regist_err != CHIAKI_ERR_SUCCESS)
+		{
+			CHIAKI_LOGE(session->log, "Session could not start the PSN registration: %s", chiaki_error_string(regist_err));
+			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+			QUIT(quit);
+		}
 		chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, 10000, session_check_state_pred_regist, session);
 		chiaki_regist_stop(&regist);
 		chiaki_regist_fini(&regist);
@@ -581,6 +625,7 @@ static void *session_thread_func(void *arg)
 			CHECK_STOP(quit_ctrl);
 		}
 		CHIAKI_LOGI(session->log, "Punching hole for data connection");
+		p5m_fase_conexao = 5;
 		ChiakiEvent event_start = { 0 };
 		event_start.type = CHIAKI_EVENT_HOLEPUNCH;
 		event_start.data_holepunch.finished = false;
@@ -592,6 +637,7 @@ static void *session_thread_func(void *arg)
 			QUIT(quit_ctrl);
 		}
 		CHIAKI_LOGI(session->log, ">> Punched hole for data connection!");
+		p5m_fase_conexao = 6;
 		data_sock = chiaki_get_holepunch_sock(session->holepunch_session, CHIAKI_HOLEPUNCH_PORT_TYPE_DATA);
 		ChiakiEvent event_finish = { 0 };
 		event_finish.type = CHIAKI_EVENT_HOLEPUNCH;
@@ -622,6 +668,30 @@ ctrl_failed:
 	}
 
 #ifdef ENABLE_SENKUSHA
+	// P5M: the network test of a connection that just worked to the same
+	// console is still good a moment later (auto-reconnect, a quick manual
+	// reconnect): reuse it and save the ~60 ms. Only on the local network;
+	// P5M_SENKUSHA_REUSE_S sets the window (0 = always test).
+	bool p5m_senkusha_reused = false;
+	{
+		const char *env = getenv("P5M_SENKUSHA_REUSE_S");
+		const uint64_t window_ms = (env ? (uint64_t)strtoul(env, NULL, 10) : 120) * 1000;
+		const uint64_t now_ms = chiaki_time_now_monotonic_ms();
+		if(!session->holepunch_session && window_ms && p5m_senkusha_last.valid
+			&& now_ms - p5m_senkusha_last.time_ms <= window_ms
+			&& strcmp(p5m_senkusha_last.host, session->connect_info.hostname) == 0)
+		{
+			session->mtu_in = p5m_senkusha_last.mtu_in;
+			session->mtu_out = p5m_senkusha_last.mtu_out;
+			session->rtt_us = p5m_senkusha_last.rtt_us;
+			p5m_senkusha_reused = true;
+			CHIAKI_LOGI(session->log, "P5M: Senkusha skipped, reusing the test from %llu s ago: MTU in %u, out %u, RTT %llu us",
+				(unsigned long long)((now_ms - p5m_senkusha_last.time_ms) / 1000),
+				(unsigned)session->mtu_in, (unsigned)session->mtu_out, (unsigned long long)session->rtt_us);
+		}
+	}
+	if(!p5m_senkusha_reused)
+	{
 	CHIAKI_LOGI(session->log, "Starting Senkusha");
 
 	ChiakiSenkusha senkusha;
@@ -649,6 +719,16 @@ ctrl_failed:
 		session->mtu_out = 1454;
 		session->rtt_us = 1000;
 		session->dontfrag = false;
+	}
+	if(err == CHIAKI_ERR_SUCCESS && !session->holepunch_session)
+	{
+		// Kept only once the stream itself comes up (see the BANG below).
+		p5m_senkusha_last.pending = true;
+		p5m_senkusha_last.mtu_in = session->mtu_in;
+		p5m_senkusha_last.mtu_out = session->mtu_out;
+		p5m_senkusha_last.rtt_us = session->rtt_us;
+		snprintf(p5m_senkusha_last.host, sizeof(p5m_senkusha_last.host), "%s", session->connect_info.hostname);
+	}
 	}
 #endif
 	if(session->rudp)

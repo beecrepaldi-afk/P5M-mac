@@ -60,6 +60,7 @@ class QmlMainWindow : public QWindow
     Q_OBJECT
     Q_PROPERTY(bool hasVideo READ hasVideo NOTIFY hasVideoChanged)
     Q_PROPERTY(int droppedFrames READ droppedFrames NOTIFY droppedFramesChanged)
+    Q_PROPERTY(QString liveStatsText READ liveStatsText NOTIFY liveStatsTextChanged)
     Q_PROPERTY(bool keepVideo READ keepVideo WRITE setKeepVideo NOTIFY keepVideoChanged)
     Q_PROPERTY(bool loadingTransitionComplete READ loadingTransitionComplete NOTIFY loadingTransitionCompleteChanged)
     Q_PROPERTY(VideoMode videoMode READ videoMode WRITE setVideoMode NOTIFY videoModeChanged)
@@ -74,6 +75,8 @@ class QmlMainWindow : public QWindow
     Q_PROPERTY(double pendingFrameAge READ pendingFrameAge NOTIFY pendingFrameAgeChanged)
 
 public:
+    // P5M: re-evaluate every qsTr after the language changed.
+    void retranslateUi();
     enum class UpdateRequestReason {
         Unknown,
         SceneChanged,
@@ -115,6 +118,8 @@ public:
 
     bool hasVideo() const;
     int droppedFrames() const;
+    QString liveStatsText() const { return live_stats_text; }
+    void setLiveStatsText(const QString &text) { if (text != live_stats_text) { live_stats_text = text; emit liveStatsTextChanged(); } }
     void increaseDroppedFrames();
 
     bool directStream() const;
@@ -180,11 +185,13 @@ public slots:
     AVBufferRef *vulkanHwDeviceCtx();
 
 signals:
+    void controllerNavigation();
     void fullscreenChanged();
     void notchFillChanged();
     void hiddenTopChanged();
     void hasVideoChanged();
     void droppedFramesChanged();
+    void liveStatsTextChanged();
     void keepVideoChanged();
     void videoModeChanged();
     void zoomFactorChanged();
@@ -319,6 +326,7 @@ private:
     QAtomicInteger<int> overlay_interaction_active = 0;
     bool keep_video = false;
     RenderBackend render_backend = RenderBackend::Vulkan;
+    QString live_stats_text;
     int grab_input = 0;
     int dropped_frames = 0;
     bool is_window_adjustable = false;
@@ -332,6 +340,7 @@ private:
 
     QmlBackend *backend = {};
     StreamSession *session = {};
+    QTimer *hidden_pause_poll = nullptr; // P5M: pause the video while the window cannot be seen
     AVBufferRef *vulkan_hw_dev_ctx = nullptr;
     std::atomic<double> queue_depth_average{0.0};
     QAtomicInteger<int> queue_depth_cached = 0;

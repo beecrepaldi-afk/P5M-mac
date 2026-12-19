@@ -1,3 +1,4 @@
+#include "macFrameCadence.h"
 #include "macDisplayPacing.h"
 #include <cassert>
 #include <cmath>
@@ -9,6 +10,49 @@ static bool near(double a, double b) { return std::abs(a - b) < 0.000001; }
 
 int main()
 {
+    using namespace p5m::display;
+    const double lead = guidedFlipLead({.002, .008, .002, .008}, 4, .0005, .0005);
+    assert(near(lead, .002) || near(lead, .008));
+    assert(near(guidedFlipLead({.003, .004, .005, .009}, 4, .001, .002), .0035));
+    assert(near(guidedFlipLead({.003, .004, .008}, 3, 0, 0), .004));
+    // The copy arrives 4 ms after its original. Space it at 16.67 ms
+    // on screen, even when the original's presentation is still pending.
+    const double slot1 = 10.005 + 1.0/60;
+    assert(near(predictionTarget(10.004, 10, 0, .005, 60, 1), slot1));
+    assert(near(predictionTarget(10.007, 10, 10.005, .004, 60, 1), slot1));
+    assert(near(predictionTarget(10.023, 10, 10.005, .004, 60, 2), slot1 + 1.0/60));
+    assert(!predictionTarget(10.017, 10, 10.005, .005, 60, 1));
+    assert(!predictionTarget(10.004, 10, 0, .005, 60, 0));
+    assert(!predictionTarget(10.004, 0, 0, .005, 60, 1));
+    assert(!predictionTarget(10.004, 10, 0, .005, 30, 1));
+    FrameCadence cadence;
+    for(int i = 0; i < 60; i++) {
+        cadence.observe(i % 2, i * 100, 100);
+        assert(cadence.replaceCopy() == (i >= 5 && i % 2));
+        assert(!cadence.fullRate());
+    }
+    for(int i = 60; i < 180; i++) {
+        cadence.observe(i % 8 == 0, i * 100, 100);
+        assert(!cadence.replaceCopy());
+        assert(!cadence.fullRate());
+    }
+    for(int i = 180; i < 196; i++)
+        cadence.observe(false, i * 100, 100);
+    assert(cadence.fullRate());
+    cadence.observe(false, 19700, 100);
+    assert(!cadence.fullRate());
+    for(int i = 0; i < 30; i++) {
+        cadence.observe(i % 3 != 0, i * 100, 100);
+        assert(cadence.replaceCopy() == (i >= 8 && i % 3 != 0));
+    }
+    assert(HalfStep::supported(59.94, 120));
+    assert(!HalfStep::supported(60, 60));
+    assert(!HalfStep::supported(60, 90));
+    HalfStep step{42, 10};
+    assert(step.due(42, 10 + 1.0/120, 60));
+    assert(!step.due(44, 10 + 1.0/120, 60));
+    assert(!step.due(42, 10 + 1.0/60, 60));
+    assert(!step.due(42, 10, 60));
     // A janela passa do Air fixo a um monitor VRR e volta a um monitor fixo.
     const auto air = decidePacing(1.0/60.0, 1.0/60.0, 60.0);
     assert(!air.variableRefresh && !air.useDisplayLink);

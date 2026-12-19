@@ -43,6 +43,8 @@ typedef struct chiaki_ctrl_t
 	ChiakiMutex notif_mutex;
 
 	bool login_pin_requested;
+	// P5M: recursos ja ligados e id reserva ja posto logo apos o login (patch 0054)
+	bool p5m_features_sent;
 	bool cant_displaya;
 	bool cant_displayb;
 
@@ -58,6 +60,8 @@ typedef struct chiaki_ctrl_t
 	uint64_t crypt_counter_local;
 	uint64_t crypt_counter_remote;
 	uint32_t keyboard_text_counter;
+	// when the last heartbeat reply was sent, 0 until the console first asks for one
+	uint64_t heartbeat_rep_last_ms;
 } ChiakiCtrl;
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_ctrl_init(ChiakiCtrl *ctrl, struct chiaki_session_t *session);

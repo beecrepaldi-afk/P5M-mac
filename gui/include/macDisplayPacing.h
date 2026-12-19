@@ -1,9 +1,36 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace p5m::display {
+
+// Fit the densest contiguous group of flip delays inside the two black
+// bars. Averaging disconnected optima can land in a gap with no samples.
+inline double guidedFlipLead(std::array<double, 128> samples, unsigned count,
+                             double before, double after)
+{
+    count = std::min(count, unsigned(samples.size()));
+    if (!count) return 0;
+    std::sort(samples.begin(), samples.begin() + count);
+    if (before + after <= 0) return samples[count / 2];
+    unsigned left = 0, best = 0;
+    double width = 0, lead = 0;
+    for (unsigned right = 0; right < count; ++right) {
+        while (left < right && samples[right] - samples[left] > before + after)
+            ++left;
+        const unsigned n = right - left + 1;
+        const double span = samples[right] - samples[left];
+        if (n > best || (n == best && span < width)) {
+            best = n;
+            width = span;
+            // delay - lead must lie in [-before, after].
+            lead = (samples[right] - after + samples[left] + before) * 0.5;
+        }
+    }
+    return lead;
+}
 
 struct PacingPolicy {
     bool variableRefresh = false;

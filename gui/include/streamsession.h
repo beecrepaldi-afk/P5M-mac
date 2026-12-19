@@ -94,6 +94,7 @@ class SdeckHapticsWorker;
 		QString initial_login_pin;
 		ChiakiConnectVideoProfile video_profile;
 		double packet_loss_max;
+		int bitrate_auto_mode = 2;
 		unsigned int audio_buffer_size;
 		int audio_volume;
 		bool mac_spatial_audio = true;
@@ -190,6 +191,7 @@ class StreamSession : public QObject
 		QString host;
 		std::atomic<int> audio_volume { SDL_MIX_MAXVOLUME };
 		double measured_bitrate = 0;
+		unsigned requested_kbps = 0;
 		double average_packet_loss = 0;
 		int32_t frames_lost = 0;
 		int32_t pending_frames_lost = 0;
@@ -233,6 +235,7 @@ class StreamSession : public QObject
 		bool rumble_haptics_on;
 		float PS_TOUCHPAD_MAX_X, PS_TOUCHPAD_MAX_Y;
 		ChiakiControllerState keyboard_state;
+		uint8_t keyboard_axis_held[4] = {}; // P5M: held keys per stick axis (bit 1 negative, bit 2 positive)
 		ChiakiControllerState touch_state;
 		QMap<int, uint8_t> touch_tracker;
 		int8_t mouse_touch_id;
@@ -251,6 +254,7 @@ class StreamSession : public QObject
 		int8_t dpad_touch_id;
 		QPair<uint16_t, uint16_t> dpad_touch_value;
 		QTimer *dpad_touch_timer, *dpad_touch_stop_timer;
+		QTimer *p5m_hidden_pause_timer = nullptr; // P5M: pauses the video a moment after the window is gone
 		QElapsedTimer double_tap_timer;
 		RumbleHapticsIntensity rumble_haptics_intensity;
 		bool start_mic_unmuted;
@@ -342,6 +346,8 @@ class StreamSession : public QObject
 		uint64_t audio_queued_max_us = 0;
 		uint64_t audio_queued_min_us = ~uint64_t(0);
 		uint64_t audio_last_raise_us = 0;
+		unsigned audio_window_stalls = 0;
+		double audio_window_max_gap_ms = 0;
 		uint64_t audio_first_frame_us = 0;
 		uint64_t audio_last_frame_us = 0;
 		unsigned audio_window_frames = 0;
@@ -351,6 +357,8 @@ class StreamSession : public QObject
 		uint64_t audio_full_scale_samples = 0, audio_measured_samples = 0;
 		QString learn_key;
 		unsigned learn_cap_kbps = 0, learn_used_kbps = 0;
+		unsigned learn_ceiling_kbps = 0; // 0 = up to LEARN_MAX_KBPS
+		bool learn_bitrate = true;
 		QElapsedTimer learn_timer;
 		bool learn_saved = false;
 		void LearnFromSession();
@@ -408,6 +416,8 @@ class StreamSession : public QObject
 		QString GetHost() { return host; }
 		bool GetConnected() { return connected; }
 		double GetMeasuredBitrate()	{ return measured_bitrate; }
+		// What this session asked the console for, in Mbit/s.
+		double GetRequestedBitrate() const	{ return requested_kbps / 1000.0; }
 		double GetAveragePacketLoss()	{ return average_packet_loss; }
 		quint64 DecoderFlushGeneration() const { return decoder_flush_generation.loadRelaxed(); }
 		int GetFramesLost()		{ return frames_lost; }
@@ -426,6 +436,8 @@ class StreamSession : public QObject
 		ChiakiPiDecoder *GetPiDecoder()	{ return pi_decoder; }
 #endif
 		void HandleKeyboardEvent(QKeyEvent *event);
+		/** P5M: the stream window became visible or stopped being visible (minimized, hidden, covered, other Space). */
+		void SetStreamWindowVisible(bool visible);
 		void HandleTouchEvent(QTouchEvent *event, qreal width, qreal height);
 		void HandleDpadTouchEvent(ChiakiControllerState *state, bool placeholder = false);
 		void HandleMouseReleaseEvent(QMouseEvent *event);

@@ -5,6 +5,7 @@
 #include <settings.h>
 
 #include <cstring>
+#include <QTimer>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -299,6 +300,23 @@ void DiscoveryManager::SendWakeup(const QString &host, const QByteArray &regist_
 
 	if(err != CHIAKI_ERR_SUCCESS)
 		throw Exception(QString("Failed to send Packet: %1").arg(chiaki_error_string(err)));
+
+	// P5M: mais dois pacotes, a 150 ms um do outro (como o Quest). E UDP sem
+	// resposta: um pacote perdido no Wi-Fi custava a espera inteira ate o
+	// proximo envio; em rajada, custa 150 ms. Falha nos repetidos so vai ao log.
+	const QByteArray host_utf8 = host.toUtf8();
+	const bool usa_ipv6 = ipv6 != nullptr;
+	for(int i = 1; i <= 2; i++)
+	{
+		QTimer::singleShot(150 * i, this, [this, host_utf8, credential, ps5, usa_ipv6]() {
+			ChiakiDiscovery *discovery = usa_ipv6
+				? (service_active_ipv6 ? &service_ipv6.discovery : nullptr)
+				: (service_active ? &service.discovery : nullptr);
+			ChiakiErrorCode e = chiaki_discovery_wakeup(&log, discovery, host_utf8.constData(), credential, ps5);
+			if(e != CHIAKI_ERR_SUCCESS)
+				CHIAKI_LOGW(&log, "P5M: repeated wakeup packet failed: %s", chiaki_error_string(e));
+		});
+	}
 }
 
 const QList<DiscoveryHost> DiscoveryManager::GetHosts() const

@@ -15,8 +15,44 @@ Pane {
     padding: 0
     background: Item {}
 
-    StackView.onActivated: {
+    function focusHosts() {
+        if (!hostsView.selectVisible()) {
+            navPlay.forceActiveFocus(Qt.TabFocusReason);
+            return;
+        }
         hostsView.forceActiveFocus(Qt.TabFocusReason);
+    }
+
+    function repairNavigation(item) {
+        if (hostsView.activeFocus) {
+            if (!hostsView.selectVisible())
+                navPlay.forceActiveFocus(Qt.TabFocusReason);
+            return;
+        }
+        // GlassButton is a QML component. Check the actual navigation
+        // regions instead of relying on its runtime type in JavaScript.
+        if (item && item.visible && item.enabled) {
+            for (let node = item.parent; node && node !== consolePane; node = node.parent) {
+                if (node === nav || node === consoleActions)
+                    return;
+            }
+        }
+        focusHosts();
+    }
+
+    property Item returnCategory: null
+
+    function openCategory(button, page) {
+        returnCategory = button;
+        root.showSettingsDialog(page);
+    }
+
+    StackView.onActivated: {
+        if (returnCategory && returnCategory.visible && returnCategory.enabled)
+            returnCategory.forceActiveFocus(Qt.TabFocusReason);
+        else
+            focusHosts();
+        returnCategory = null;
         if(!Chiaki.autoConnect && !root.initialAsk && !Chiaki.window.directStream)
         {
             root.initialAsk = true;
@@ -107,46 +143,46 @@ Pane {
                     Layout.fillWidth: true
                     text: qsTr("Play")
                     selected: true
-                    onClicked: hostsView.forceActiveFocus(Qt.TabFocusReason)
+                    onClicked: consolePane.focusHosts()
                     KeyNavigation.down: navScreen
-                    KeyNavigation.right: hostsView
+                    KeyNavigation.right: hostsView.visibleCount ? hostsView : addButton
                 }
                 GlassButton {
                     id: navScreen
                     Layout.fillWidth: true
                     text: qsTr("Screen")
-                    onClicked: root.showSettingsDialog("screen")
+                    onClicked: consolePane.openCategory(navScreen, "screen")
                     KeyNavigation.up: navPlay
                     KeyNavigation.down: navStream
-                    KeyNavigation.right: hostsView
+                    KeyNavigation.right: hostsView.visibleCount ? hostsView : addButton
                 }
                 GlassButton {
                     id: navStream
                     Layout.fillWidth: true
                     text: qsTr("Stream")
-                    onClicked: root.showSettingsDialog("stream")
+                    onClicked: consolePane.openCategory(navStream, "stream")
                     KeyNavigation.up: navScreen
                     KeyNavigation.down: navController
-                    KeyNavigation.right: hostsView
+                    KeyNavigation.right: hostsView.visibleCount ? hostsView : addButton
                 }
                 GlassButton {
                     id: navController
                     Layout.fillWidth: true
                     text: qsTr("Controller")
-                    onClicked: root.showSettingsDialog("controller")
+                    onClicked: consolePane.openCategory(navController, "controller")
                     KeyNavigation.up: navStream
                     KeyNavigation.down: navGeneral
-                    KeyNavigation.right: hostsView
+                    KeyNavigation.right: hostsView.visibleCount ? hostsView : addButton
                 }
                 GlassButton {
                     id: navGeneral
                     Layout.fillWidth: true
                     text: qsTr("General")
                     glyph: "OPTIONS"
-                    onClicked: root.showSettingsDialog("general")
+                    onClicked: consolePane.openCategory(navGeneral, "general")
                     KeyNavigation.up: navController
                     KeyNavigation.down: navReport
-                    KeyNavigation.right: hostsView
+                    KeyNavigation.right: hostsView.visibleCount ? hostsView : addButton
                 }
                 Item { Layout.fillHeight: true }
                 GlassButton {
@@ -156,7 +192,7 @@ Pane {
                     onClicked: root.reportProblem()
                     KeyNavigation.up: navGeneral
                     KeyNavigation.down: navQuit
-                    KeyNavigation.right: hostsView
+                    KeyNavigation.right: hostsView.visibleCount ? hostsView : addButton
                 }
                 GlassButton {
                     id: navQuit
@@ -165,7 +201,7 @@ Pane {
                     glyph: "circle"
                     onClicked: consolePane.confirmQuit()
                     KeyNavigation.up: navReport
-                    KeyNavigation.right: hostsView
+                    KeyNavigation.right: hostsView.visibleCount ? hostsView : addButton
                 }
             }
 
@@ -223,12 +259,14 @@ Pane {
                         return false;
                     }
 
-                    onCountChanged: {
-                        if (currentItem && currentItem.visible)
-                            return;
+                    function selectVisible() {
+                        if (currentIndex >= 0 && currentIndex < count && model[currentIndex]?.display)
+                            return true;
                         currentIndex = -1;
-                        step(1);
+                        return step(1);
                     }
+                    onCountChanged: Qt.callLater(selectVisible)
+                    onVisibleCountChanged: Qt.callLater(selectVisible)
 
                     Keys.onUpPressed: step(-1)
                     Keys.onDownPressed: {
@@ -415,6 +453,7 @@ Pane {
 
                 // Console actions, all reachable from the list with Down.
                 RowLayout {
+                    id: consoleActions
                     Layout.fillWidth: true
                     Layout.topMargin: 12
                     spacing: 10
@@ -424,7 +463,7 @@ Pane {
                         text: qsTr("Add console by address")
                         glyph: "R3"
                         onClicked: root.showManualHostDialog()
-                        KeyNavigation.up: hostsView
+                        KeyNavigation.up: hostsView.visibleCount ? hostsView : navPlay
                         KeyNavigation.left: navPlay
                         KeyNavigation.right: psnButton.visible ? psnButton : discoveryButton
                     }
@@ -434,7 +473,7 @@ Pane {
                         text: qsTr("Refresh PSN consoles")
                         glyph: "R1"
                         onClicked: Chiaki.refreshPsnToken()
-                        KeyNavigation.up: hostsView
+                        KeyNavigation.up: hostsView.visibleCount ? hostsView : navPlay
                         KeyNavigation.left: addButton
                         KeyNavigation.right: discoveryButton
                     }
@@ -444,7 +483,7 @@ Pane {
                         value: Chiaki.discoveryEnabled ? qsTr("On") : qsTr("Off")
                         valueColor: Chiaki.discoveryEnabled ? Theme.active : Theme.textSecondary
                         onClicked: Chiaki.discoveryEnabled = !Chiaki.discoveryEnabled
-                        KeyNavigation.up: hostsView
+                        KeyNavigation.up: hostsView.visibleCount ? hostsView : navPlay
                         KeyNavigation.left: psnButton.visible ? psnButton : addButton
                     }
                     Item { Layout.fillWidth: true }

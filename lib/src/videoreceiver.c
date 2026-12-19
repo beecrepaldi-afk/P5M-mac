@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <chiaki/videoreceiver.h>
+#include <chiaki/p5mlivestats.h>
+#include <chiaki/time.h>
 #include "../include/chiaki/session.h"
 
 #include <string.h>
+#include <stdlib.h>
 #include <chiaki/time.h>
 
 // P5M diary: how long a frame takes to arrive (first unit -> flushed to the
@@ -14,6 +17,10 @@ static struct {
 	uint64_t span_sum_us, span_max_us, gap_max_us;
 	unsigned frames, units_sum, fec_used, failed, cur_units;
 	unsigned slices_sum, slices_max, slices_frames;
+	// How a loss ends: with an IDR (picture frozen until it arrives) or with
+	// the corrupt-frame report alone. Answers whether IDR-on-FEC-failure pays.
+	unsigned idr_requests, idr_received, skipped_waiting;
+	uint64_t idr_wait_start_us, frozen_sum_us, frozen_max_us;
 } p5m_frames;
 
 // Slice NAL units in one access unit (Annex B): several slices per frame
@@ -55,18 +62,27 @@ static void p5m_frames_note_flush(ChiakiLog *log, ChiakiFrameProcessorFlushResul
 		p5m_frames.window_start_us = now;
 	if(now - p5m_frames.window_start_us >= 10000000 && p5m_frames.frames)
 	{
-		CHIAKI_LOGI(log, "[frames] 10s: %u frames, first->last unit avg %.2f max %.1f ms, %.1f units/frame, "
-				"start gap max %.1f ms, FEC used %u, failed %u, slices per frame avg %.2f max %u",
+		CHIAKI_LOGW(log, "[frames] 10s: %u frames, first->last unit avg %.2f max %.1f ms, %.1f units/frame, "
+				"start gap max %.1f ms, FEC used %u, failed %u, slices per frame avg %.2f max %u, "
+				"IDR requested %u received %u, %u frames skipped waiting, frozen %.0f ms (max %.0f)",
 				p5m_frames.frames, p5m_frames.span_sum_us / 1000.0 / p5m_frames.frames, p5m_frames.span_max_us / 1000.0,
 				(double)p5m_frames.units_sum / p5m_frames.frames, p5m_frames.gap_max_us / 1000.0,
 				p5m_frames.fec_used, p5m_frames.failed,
-				p5m_frames.slices_frames ? (double)p5m_frames.slices_sum / p5m_frames.slices_frames : 0.0, p5m_frames.slices_max);
+				p5m_frames.slices_frames ? (double)p5m_frames.slices_sum / p5m_frames.slices_frames : 0.0, p5m_frames.slices_max,
+				p5m_frames.idr_requests, p5m_frames.idr_received, p5m_frames.skipped_waiting,
+				p5m_frames.frozen_sum_us / 1000.0, p5m_frames.frozen_max_us / 1000.0);
+		p5m_frames.idr_requests = p5m_frames.idr_received = p5m_frames.skipped_waiting = 0;
+		p5m_frames.frozen_sum_us = p5m_frames.frozen_max_us = 0;
 		p5m_frames.window_start_us = now;
 		p5m_frames.span_sum_us = p5m_frames.span_max_us = p5m_frames.gap_max_us = 0;
 		p5m_frames.frames = p5m_frames.units_sum = p5m_frames.fec_used = p5m_frames.failed = 0;
 		p5m_frames.slices_sum = p5m_frames.slices_max = p5m_frames.slices_frames = 0;
 	}
 }
+
+// While waiting for a requested IDR frame, request it again this often, in case the request
+// or the IDR frame itself was lost; otherwise the picture would stay frozen
+#define VIDEO_IDR_RETRY_INTERVAL_MS 1000
 
 static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *video_receiver);
 
@@ -117,6 +133,7 @@ CHIAKI_EXPORT void chiaki_video_receiver_init(ChiakiVideoReceiver *video_receive
 	chiaki_bitstream_init(&video_receiver->bitstream, video_receiver->log, video_receiver->session->connect_info.video_profile.codec);
 	chiaki_mutex_init(&video_receiver->waiting_for_idr_mutex, false);
 	video_receiver->waiting_for_idr = false;
+	video_receiver->idr_request_last_ms = 0;
 	chiaki_mutex_init(&video_receiver->frames_lost_mutex, false);
 }
 
@@ -133,7 +150,42 @@ CHIAKI_EXPORT void chiaki_video_receiver_set_waiting_for_idr(ChiakiVideoReceiver
 {
 	chiaki_mutex_lock(&video_receiver->waiting_for_idr_mutex);
 	video_receiver->waiting_for_idr = waiting_for_idr;
+	if(waiting_for_idr)
+		video_receiver->idr_request_last_ms = chiaki_time_now_monotonic_ms();
 	chiaki_mutex_unlock(&video_receiver->waiting_for_idr_mutex);
+}
+
+/**
+ * While waiting for an IDR frame, request it again once VIDEO_IDR_RETRY_INTERVAL_MS has passed
+ * since it was last requested.
+ */
+static void video_receiver_retry_idr_request(ChiakiVideoReceiver *video_receiver)
+{
+	chiaki_mutex_lock(&video_receiver->waiting_for_idr_mutex);
+	uint64_t now_ms = chiaki_time_now_monotonic_ms();
+	bool due = video_receiver->waiting_for_idr
+		&& now_ms - video_receiver->idr_request_last_ms >= VIDEO_IDR_RETRY_INTERVAL_MS;
+	if(due)
+		video_receiver->idr_request_last_ms = now_ms;
+	chiaki_mutex_unlock(&video_receiver->waiting_for_idr_mutex);
+	if(!due)
+		return;
+
+	ChiakiErrorCode err = stream_connection_send_idr_request(&video_receiver->session->stream_connection);
+	p5m_frames.idr_requests++;
+	if(err == CHIAKI_ERR_SUCCESS)
+		CHIAKI_LOGI(video_receiver->log, "Still waiting for IDR frame, requested it again");
+	else
+		CHIAKI_LOGW(video_receiver->log, "Still waiting for IDR frame and the request could not be sent again: %s", chiaki_error_string(err));
+}
+
+CHIAKI_EXPORT void chiaki_video_receiver_idr_heartbeat(ChiakiVideoReceiver *video_receiver)
+{
+	// The retry below normally runs as video packets arrive. When video stops
+	// altogether while an IDR is pending (the request after a pause was lost,
+	// say), nothing would ask again; the 1 s heartbeat covers that case. The
+	// shared interval keeps it from doubling the requests.
+	video_receiver_retry_idr_request(video_receiver);
 }
 
 CHIAKI_EXPORT bool chiaki_video_receiver_get_waiting_for_idr(ChiakiVideoReceiver *video_receiver)
@@ -176,6 +228,21 @@ CHIAKI_EXPORT void chiaki_video_receiver_stream_info(ChiakiVideoReceiver *video_
 
 CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_receiver, ChiakiTakionAVPacket *packet)
 {
+	// P5M test hook: P5M_TEST_FRAME_LOSS=<percent> drops every packet of that
+	// share of video frames (chosen by frame index), as when a whole small
+	// frame is lost. Dropped before the loss count sees them.
+	{
+		static int frame_loss_pct = -1;
+		if(frame_loss_pct < 0)
+		{
+			const char *e = getenv("P5M_TEST_FRAME_LOSS");
+			frame_loss_pct = e ? atoi(e) : 0;
+		}
+		if(frame_loss_pct > 0 && (packet->frame_index * 2654435761u >> 16) % 100 < (unsigned)frame_loss_pct)
+			return;
+	}
+	if(video_receiver->packet_stats)
+		chiaki_packet_stats_push_video_index(video_receiver->packet_stats, packet->packet_index);
 	// old frame?
 	ChiakiSeqNum16 frame_index = packet->frame_index;
 	ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
@@ -294,6 +361,9 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 					if(err == CHIAKI_ERR_SUCCESS)
 					{
 						chiaki_video_receiver_set_waiting_for_idr(video_receiver, true);
+						p5m_frames.idr_requests++;
+						if(!p5m_frames.idr_wait_start_us)
+							p5m_frames.idr_wait_start_us = chiaki_time_now_monotonic_us();
 						CHIAKI_LOGI(video_receiver->log, "FEC failed, waiting for IDR frame");
 					}
 					else
@@ -304,6 +374,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 				else
 				{
 					CHIAKI_LOGW(video_receiver->log, "Video FEC failure, already waiting for requested IDR");
+					video_receiver_retry_idr_request(video_receiver);
 				}
 				ChiakiEvent event = { 0 };
 				event.type = CHIAKI_EVENT_VIDEO_FEC_FAILURE;
@@ -315,6 +386,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 		chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
 		video_receiver->frames_lost += lost;
 		video_receiver->frames_lost_total += lost;
+		p5m_live_count(P5M_LIVE_FRAMES_LOST, (unsigned)lost);
 		chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
 		video_receiver->frame_index_prev = video_receiver->frame_index_cur;
 	}
@@ -333,11 +405,22 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 			if(slice.slice_type == CHIAKI_BITSTREAM_SLICE_I)
 			{
 				chiaki_video_receiver_set_waiting_for_idr(video_receiver, false);
+				p5m_frames.idr_received++;
+				if(p5m_frames.idr_wait_start_us)
+				{
+					const uint64_t frozen = chiaki_time_now_monotonic_us() - p5m_frames.idr_wait_start_us;
+					p5m_frames.frozen_sum_us += frozen;
+					if(frozen > p5m_frames.frozen_max_us)
+						p5m_frames.frozen_max_us = frozen;
+					p5m_frames.idr_wait_start_us = 0;
+				}
 				CHIAKI_LOGI(video_receiver->log, "Received IDR frame, resuming decode");
 			}
 			else
 			{
 				CHIAKI_LOGV(video_receiver->log, "Skipping P-frame %d while waiting for IDR", (int)video_receiver->frame_index_cur);
+				p5m_frames.skipped_waiting++;
+				video_receiver_retry_idr_request(video_receiver);
 				video_receiver->frame_index_prev = video_receiver->frame_index_cur;
 				return CHIAKI_ERR_SUCCESS;
 			}
@@ -367,6 +450,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 					chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
 					video_receiver->frames_lost++;
 					video_receiver->frames_lost_total++;
+					p5m_live_count(P5M_LIVE_FRAMES_LOST, 1);
 					chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
 					CHIAKI_LOGW(video_receiver->log, "Missing reference frame %d for decoding frame %d", (int)ref_frame_index, (int)video_receiver->frame_index_cur);
 				}

@@ -7,6 +7,8 @@
 #endif
 #include "chiaki/log.h"
 #include "chiaki/time.h"
+#include "chiaki/p5mlivestats.h"
+#include "chiaki/takion.h"
 #include "streamsession.h"
 
 #include <qpa/qplatformnativeinterface.h>
@@ -168,12 +170,38 @@ public:
         valueFont.setPixelSize(18);
         valueFont.setBold(true);
 
+        QFont detailFont;
+        detailFont.setPixelSize(13);
+        QFont detailValueFont;
+        detailValueFont.setPixelSize(14);
+        detailValueFont.setBold(true);
+        detailValueFont.setStyleHint(QFont::Monospace);
+
         bitrateRow = makeRow(tr("Mbps"), QColor(QStringLiteral("#00a7ff")), titleFont, valueFont, bitrateValue);
-        queueRow = makeRow(tr("queue depth avg"), QColor(QStringLiteral("#90caf9")), titleFont, valueFont, queueDepthValue);
-        pendingRow = makeRow(tr("pending frame age"), QColor(QStringLiteral("#90caf9")), titleFont, valueFont, pendingAgeValue);
-        packetLossRow = makeRow(tr("packet loss"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, packetLossValue);
-        droppedFramesRow = makeRow(tr("dropped frames"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, droppedFramesValue);
-        lostFramesRow = makeRow(tr("lost frames"), QColor(QStringLiteral("#ef9a9a")), titleFont, valueFont, lostFramesValue);
+        // Detailed numbers, one window per second (lib/src/p5mlivestats.c).
+        bitrateDetailRow = makeRow(tr("console / asked"), QColor(QStringLiteral("#81d4fa")), detailFont, detailValueFont, bitrateDetailValue);
+        networkRow = makeRow(tr("RTT · jitter"), QColor(QStringLiteral("#81d4fa")), detailFont, detailValueFont, networkValue);
+        fpsRow = makeRow(tr("fps in → shown"), QColor(QStringLiteral("#a5d6a7")), detailFont, detailValueFont, fpsValue);
+        pacingRow = makeRow(tr("frame pacing"), QColor(QStringLiteral("#a5d6a7")), detailFont, detailValueFont, pacingValue);
+        receiveRow = makeRow(tr("frame on network"), QColor(QStringLiteral("#90caf9")), detailFont, detailValueFont, receiveValue);
+        decodeRow = makeRow(tr("decode"), QColor(QStringLiteral("#90caf9")), detailFont, detailValueFont, decodeValue);
+        renderRow = makeRow(tr("render (GPU)"), QColor(QStringLiteral("#90caf9")), detailFont, detailValueFont, renderValue);
+        screenRow = makeRow(tr("decoded → screen"), QColor(QStringLiteral("#90caf9")), detailFont, detailValueFont, screenValue);
+        totalRow = makeRow(tr("receive → screen"), QColor(QStringLiteral("#ffe082")), titleFont, valueFont, totalValue);
+        packetLossRow = makeRow(tr("packet loss"), QColor(QStringLiteral("#ef9a9a")), detailFont, detailValueFont, packetLossValue);
+        frameIssuesRow = makeRow(tr("repeated · dropped · lost"), QColor(QStringLiteral("#ef9a9a")), detailFont, detailValueFont, frameIssuesValue);
+        // Kept for the old totals.
+        queueRow = makeRow(tr("queue depth avg"), QColor(QStringLiteral("#90caf9")), detailFont, detailValueFont, queueDepthValue);
+        pendingRow = makeRow(tr("pending frame age"), QColor(QStringLiteral("#90caf9")), detailFont, detailValueFont, pendingAgeValue);
+        droppedFramesRow = makeRow(tr("dropped frames"), QColor(QStringLiteral("#ef9a9a")), detailFont, detailValueFont, droppedFramesValue);
+        lostFramesRow = makeRow(tr("lost frames"), QColor(QStringLiteral("#ef9a9a")), detailFont, detailValueFont, lostFramesValue);
+
+        live_timer.setInterval(1000);
+        connect(&live_timer, &QTimer::timeout, this, [this] {
+            p5m_live_snapshot(&live);
+            live_valid = live.seconds > 0.5 && live.seconds < 3.0;
+            refresh();
+        });
 
         outer->addWidget(panel, 0, Qt::AlignRight | Qt::AlignVCenter);
 
@@ -193,15 +221,27 @@ public:
     void setOverlayVisible(bool visible)
     {
         if (visible) {
-            updateTransientParent();
-            syncGeometry();
+            if (!live_timer.isActive()) {
+                p5m_live_snapshot(&live); // throw away what piled up while hidden
+                live_valid = false;
+                live_timer.start();
+            }
             refresh();
-            if (!isVisible())
-                show();
-            updateTransientParent();
-            if (owner)
-                owner->requestActivate();
+            // Shown inside the stream's own layer (StreamView.qml reads
+            // liveStatsText). A window on top of the stream makes macOS
+            // compose the screen: measured 18/12/2026 with GTA, lowest
+            // mode 8 -> 39 ms and low latency 59 -> 40 fps.
+            if (!(owner && owner->runtimeRendererBackend() == int(RenderBackend::Metal))) {
+                updateTransientParent();
+                syncGeometry();
+                if (!isVisible())
+                    show();
+                updateTransientParent();
+                if (owner)
+                    owner->requestActivate();
+            }
         } else {
+            live_timer.stop();
             if (QWindow *overlay_window = windowHandle())
                 overlay_window->setTransientParent(nullptr);
             hide();
@@ -232,6 +272,8 @@ public:
         if (current_session)
             QObject::disconnect(current_session, nullptr, this, nullptr);
         current_session = session;
+        live = {};
+        live_valid = false;
         if (current_session) {
             connect(current_session, &StreamSession::MeasuredBitrateChanged, this, &StatsOverlayWidget::refresh);
             connect(current_session, &StreamSession::AveragePacketLossChanged, this, &StatsOverlayWidget::refresh);
@@ -245,15 +287,74 @@ public:
         StreamSession *session = current_session;
         const bool hasSession = session != nullptr;
 
-        bitrateRow->setVisible(hasSession);
-        if (hasSession)
-            bitrateValue->setText(QString::number(session->GetMeasuredBitrate(), 'f', 1));
-        else
-            bitrateValue->clear();
+        auto ms = [](double v) { return QString::number(v, 'f', v < 10 ? 1 : 0); };
+        const auto &T = live.timing;
+        const bool L = hasSession && live_valid;
 
-        queueRow->setVisible(true);
+        bitrateRow->setVisible(hasSession);
+        if (hasSession) {
+            // Payload actually received this second; the session figure
+            // (console's own report window) when there is none yet.
+            const double actual = L ? live.video_bytes * 8.0 / live.seconds / 1e6 : session->GetMeasuredBitrate();
+            bitrateValue->setText(QString::number(actual, 'f', 1));
+        } else {
+            bitrateValue->clear();
+        }
+
+        bitrateDetailRow->setVisible(hasSession);
+        if (hasSession) {
+            const double asked = session->GetRequestedBitrate();
+            bitrateDetailValue->setText(live.console_target_mbps > 0
+                ? tr("%1 / %2").arg(live.console_target_mbps, 0, 'f', 1).arg(asked, 0, 'f', 0)
+                : tr("— / %1").arg(asked, 0, 'f', 0));
+        }
+
+        networkRow->setVisible(L && (live.rtt_ms > 0 || T[P5M_LIVE_NET_INTERVAL].n));
+        if (L)
+            networkValue->setText(tr("%1 · %2 ms").arg(live.rtt_ms > 0 ? ms(live.rtt_ms) : QStringLiteral("—"))
+                                  .arg(T[P5M_LIVE_NET_INTERVAL].n ? ms(T[P5M_LIVE_NET_INTERVAL].stddev_ms) : QStringLiteral("—")));
+
+        fpsRow->setVisible(L);
+        if (L)
+            fpsValue->setText(tr("%1 → %2").arg(live.counter[P5M_LIVE_FRAMES_RECEIVED] / live.seconds, 0, 'f', 0)
+                              .arg(live.counter[P5M_LIVE_FRAMES_SHOWN] / live.seconds, 0, 'f', 0)
+                              + (live.counter[P5M_LIVE_FRAMES_GENERATED]
+                                 ? tr(" (%1 predicted)").arg(live.counter[P5M_LIVE_FRAMES_GENERATED] / live.seconds, 0, 'f', 0)
+                                 : QString()));
+
+        pacingRow->setVisible(L && T[P5M_LIVE_PRESENT_INTERVAL].n);
+        if (L && T[P5M_LIVE_PRESENT_INTERVAL].n)
+            pacingValue->setText(tr("%1 ± %2 ms (max %3)").arg(ms(T[P5M_LIVE_PRESENT_INTERVAL].avg_ms))
+                                 .arg(QString::number(T[P5M_LIVE_PRESENT_INTERVAL].stddev_ms, 'f', 1))
+                                 .arg(ms(T[P5M_LIVE_PRESENT_INTERVAL].max_ms)));
+
+        auto stage = [&](QWidget *row, QLabel *label, P5MLiveTiming which) {
+            row->setVisible(L && T[which].n);
+            if (L && T[which].n)
+                label->setText(tr("%1 ms (max %2)").arg(QString::number(T[which].avg_ms, 'f', 2)).arg(ms(T[which].max_ms)));
+        };
+        stage(receiveRow, receiveValue, P5M_LIVE_NET_SPAN);
+        stage(decodeRow, decodeValue, P5M_LIVE_DECODE);
+        stage(renderRow, renderValue, P5M_LIVE_GPU);
+        stage(screenRow, screenValue, P5M_LIVE_DECODED_TO_SCREEN);
+
+        // First packet of a frame to the glass: network span + decode +
+        // decoded -> screen. Averages add up; the stages are measured
+        // apart, so this is an estimate, not one clock end to end.
+        const bool total = L && T[P5M_LIVE_NET_SPAN].n && T[P5M_LIVE_DECODED_TO_SCREEN].n && T[P5M_LIVE_DECODE].n;
+        totalRow->setVisible(total);
+        if (total)
+            totalValue->setText(QStringLiteral("≈ ") + tr("%1 ms").arg(T[P5M_LIVE_NET_SPAN].avg_ms + T[P5M_LIVE_DECODE].avg_ms + T[P5M_LIVE_DECODED_TO_SCREEN].avg_ms, 0, 'f', 1));
+
+        frameIssuesRow->setVisible(L);
+        if (L)
+            frameIssuesValue->setText(tr("%1 · %2 · %3").arg(live.counter[P5M_LIVE_FRAMES_REPEATED])
+                                      .arg(live.counter[P5M_LIVE_FRAMES_DROPPED] + live.counter[P5M_LIVE_FRAMES_NOT_SHOWN])
+                                      .arg(live.counter[P5M_LIVE_FRAMES_LOST]));
+
+        queueRow->setVisible(!L);
         queueDepthValue->setText(QString::number(owner ? owner->queueDepthAverage() : 0.0, 'f', 1));
-        pendingRow->setVisible(true);
+        pendingRow->setVisible(!L);
         pendingAgeValue->setText(tr("%1 ms").arg((owner ? owner->pendingFrameAge() : 0.0) * 1000.0, 0, 'f', 0));
 
         packetLossRow->setVisible(hasSession);
@@ -273,13 +374,40 @@ public:
             lostFramesValue->setText(QString::number(session->GetFramesLost()));
         else
             lostFramesValue->clear();
+        publishText();
     }
 
 private:
+    // The rows as text for the in-layer panel.
+    void publishText()
+    {
+        if (!owner)
+            return;
+        QStringList lines;
+        for (QWidget *row : { bitrateRow, bitrateDetailRow, networkRow, fpsRow, pacingRow, receiveRow, decodeRow,
+                              renderRow, screenRow, totalRow, packetLossRow, frameIssuesRow }) {
+            if (!row || row->isHidden())
+                continue;
+            const auto labels = row->findChildren<QLabel *>(QString(), Qt::FindDirectChildrenOnly);
+            if (labels.size() >= 2)
+                lines << labels[1]->text() + QStringLiteral("  ") + labels[0]->text();
+        }
+        owner->setLiveStatsText(lines.join(QLatin1Char('\n')));
+    }
+
     QPointer<QmlMainWindow> owner;
     QPointer<QmlBackend> backend;
     QPointer<StreamSession> current_session;
+    QTimer live_timer;
+    P5MLiveSnapshot live {};
+    bool live_valid = false;
     QWidget *bitrateRow = nullptr;
+    QWidget *bitrateDetailRow = nullptr, *networkRow = nullptr, *fpsRow = nullptr, *pacingRow = nullptr;
+    QWidget *receiveRow = nullptr, *decodeRow = nullptr, *renderRow = nullptr, *screenRow = nullptr;
+    QWidget *totalRow = nullptr, *frameIssuesRow = nullptr;
+    QLabel *bitrateDetailValue = nullptr, *networkValue = nullptr, *fpsValue = nullptr, *pacingValue = nullptr;
+    QLabel *receiveValue = nullptr, *decodeValue = nullptr, *renderValue = nullptr, *screenValue = nullptr;
+    QLabel *totalValue = nullptr, *frameIssuesValue = nullptr;
     QWidget *queueRow = nullptr;
     QWidget *pendingRow = nullptr;
     QWidget *packetLossRow = nullptr;
@@ -2720,6 +2848,7 @@ int QmlMainWindow::droppedFrames() const
 void QmlMainWindow::increaseDroppedFrames()
 {
     dropped_frames_current.fetchAndAddRelaxed(1);
+    p5m_live_count(P5M_LIVE_FRAMES_DROPPED, 1);
 }
 
 bool QmlMainWindow::keepVideo() const
@@ -5145,6 +5274,21 @@ renderer_backend_ready:
         startup_warmup_preserve_next_session_change = false;
         session = s;
         stream_session_active.storeRelease(s ? 1 : 0);
+        // P5M: Qt says when the window goes away but not always when it comes
+        // back (unhiding the app sends no Expose), so the window is also asked
+        // directly, a few times a second, while a session is open.
+        if (!hidden_pause_poll) {
+            hidden_pause_poll = new QTimer(this);
+            hidden_pause_poll->setInterval(250);
+            connect(hidden_pause_poll, &QTimer::timeout, this, [this]() {
+                if (session)
+                    session->SetStreamWindowVisible(macWindowCanBeSeen(this));
+            });
+        }
+        if (s)
+            hidden_pause_poll->start();
+        else
+            hidden_pause_poll->stop();
         startup_video_visible_generation.fetchAndAddRelaxed(1);
         grab_input = 0;
         if (session)
@@ -5921,9 +6065,18 @@ void QmlMainWindow::updateVSync()
 #if defined(Q_OS_MACOS)
     if (render_backend == RenderBackend::Metal) {
         const bool vsync = settings->GetVSyncEnabled();
+        const bool steer = settings->GetTearSteerEnabled();
+        const bool fx = settings->GetMetalFxEnabled();
         const bool hdr = settings->GetHdrOutputEnabled();
-        QMetaObject::invokeMethod(quick_render, [this, vsync, hdr]() {
+        const bool fg = settings->GetFrameGenEnabled();
+        const bool high = settings->GetHighRefreshEnabled();
+        chiaki_takion_set_av_reorder_timeout_us(settings->GetReorderTimeoutUs());
+        QMetaObject::invokeMethod(quick_render, [this, vsync, steer, fx, hdr, fg, high]() {
+            metal_renderer->setHighRefresh(high);
             metal_renderer->setVSync(vsync);
+            metal_renderer->setTearSteer(steer);
+            metal_renderer->setMetalFx(fx);
+            metal_renderer->setFrameGen(fg);
             metal_renderer->setHdr(hdr);
         });
         return;
@@ -7661,6 +7814,12 @@ void QmlMainWindow::render()
 
 }
 
+void QmlMainWindow::retranslateUi()
+{
+    if (qml_engine)
+        qml_engine->retranslate();
+}
+
 bool QmlMainWindow::handleShortcut(QKeyEvent *event)
 {
 #if defined(Q_OS_MACOS)
@@ -7756,6 +7915,11 @@ bool QmlMainWindow::event(QEvent *event)
         }
         break;
     case QEvent::KeyPress:
+        // Controller keys are synchronous, synthetic events. Restore the
+        // offscreen scene before dispatching the first key, even when
+        // the native window has stayed active throughout discovery.
+        if (!session && !event->spontaneous() && isActive())
+            emit controllerNavigation();
         if (handleShortcut(static_cast<QKeyEvent*>(event)))
             return true;
     case QEvent::KeyRelease:
@@ -7798,6 +7962,9 @@ bool QmlMainWindow::event(QEvent *event)
 
     switch (event->type()) {
     case QEvent::Expose:
+        // P5M: hidden, minimized or covered window = the console pauses the video.
+        if (session)
+            session->SetStreamWindowVisible(isExposed());
         if (isExposed())
             updateSwapchain();
         else
@@ -7858,6 +8025,11 @@ bool QmlMainWindow::initMetal()
         scheduleUpdate(false, UpdateRequestReason::VSync);
     });
     metal_renderer->setVSync(settings->GetVSyncEnabled());
+    metal_renderer->setTearSteer(settings->GetTearSteerEnabled());
+    metal_renderer->setMetalFx(settings->GetMetalFxEnabled());
+    metal_renderer->setFrameGen(settings->GetFrameGenEnabled());
+    metal_renderer->setHighRefresh(settings->GetHighRefreshEnabled());
+    chiaki_takion_set_av_reorder_timeout_us(settings->GetReorderTimeoutUs());
     metal_renderer->setHdr(settings->GetHdrOutputEnabled());
     metal_renderer->setPresentedCallback([this]() {
         if (!metal_present_deferred.testAndSetAcquire(1, 0))
@@ -7885,11 +8057,12 @@ void QmlMainWindow::scheduleDeferredMetalRender()
 void QmlMainWindow::renderMetal(bool scheduled)
 {
 #if defined(Q_OS_MACOS)
-    // Over the internet (PSN) frames arrive irregularly: keeping one picture
-    // per refresh held most of them back a refresh (~15 ms). There, drop one
-    // after a few held instead of after half a second. (Known only once the
-    // PSN connection is up, hence checked here.)
-    metal_renderer->setHoldLimit(30);
+    // After a late picture, the ones behind it are held a refresh to keep
+    // one per refresh; after this many in a row one is dropped to win the
+    // refresh back. A/B on the PS5 at 60 fps (18/12/2026): 10 gave 20.2 ms
+    // against 29.3 with 30, for 4 more drops per 10 s; 4 gave twice the
+    // stutter.
+    metal_renderer->setHoldLimit(10);
     metal_renderer->setSourceFrameRate(1000.0 / stream_configured_frame_interval_ms);
     const qint64 render_entry_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
     last_render_entry_us.storeRelease(render_entry_us);

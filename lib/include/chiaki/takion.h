@@ -168,6 +168,12 @@ typedef struct chiaki_takion_t
 	uint16_t p5m_fec_last_unit, p5m_fec_units_total, p5m_fec_units_fec;
 	uint32_t p5m_fec_received;
 	ChiakiTakionSendBuffer send_buffer;
+	/**
+	 * send_buffer only exists from the end of the handshake until the receive loop ends.
+	 * Senders may only push into it while send_buffer_active is true.
+	 */
+	bool send_buffer_active;
+	ChiakiMutex send_buffer_active_mutex;
 
 	ChiakiTakionCallback cb;
 	void *cb_user;
@@ -280,13 +286,15 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_congestion(ChiakiTakion *takion
 /**
  * Thread-safe while Takion is running.
  */
+CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_p5m_send_ext_message(ChiakiTakion *takion, const uint8_t *payload, size_t payload_size);
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_state(ChiakiTakion *takion, ChiakiSeqNum16 seq_num, ChiakiFeedbackState *feedback_state);
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion, uint8_t *audio_packet, size_t packet_size, bool ps5);
 /**
  * Thread-safe while Takion is running.
+ * @param event_count number of history events contained in payload
  */
-CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history(ChiakiTakion *takion, ChiakiSeqNum16 seq_num, uint8_t *payload, size_t payload_size);
+CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history(ChiakiTakion *takion, ChiakiSeqNum16 seq_num, uint8_t event_count, uint8_t *payload, size_t payload_size);
 
 #define CHIAKI_TAKION_V9_AV_HEADER_SIZE_VIDEO 0x17
 #define CHIAKI_TAKION_V9_AV_HEADER_SIZE_AUDIO 0x12
@@ -315,6 +323,12 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v7_av_packet_parse(ChiakiTakionAVPac
 #define CHIAKI_TAKION_CONGESTION_PACKET_SIZE 0xf
 
 CHIAKI_EXPORT void chiaki_takion_format_congestion(uint8_t *buf, ChiakiTakionCongestionPacket *packet, uint64_t key_pos);
+
+/**
+ * P5M: how long a missing AV packet is waited for before the queue skips it
+ * (default 16 ms, clamped to 1..50 ms). Global; takes effect at once.
+ */
+CHIAKI_EXPORT void chiaki_takion_set_av_reorder_timeout_us(uint64_t us);
 
 #ifdef __cplusplus
 }

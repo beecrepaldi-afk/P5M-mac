@@ -1,8 +1,13 @@
 #include "metalrenderer.h"
 #include "macHdrLayer.h"
 #include "macDisplayPacing.h"
+#include "macFrameCadence.h"
 #include "macPresentationStats.h"
 #include "macRenderDeadline.h"
+
+extern "C" {
+#include <chiaki/p5mlivestats.h>
+}
 #if __has_include(<StateReporting/StateReporting.h>)
 #import <StateReporting/StateReporting.h>
 #define P5M_STATE_REPORTING 1
@@ -216,16 +221,13 @@ static float sample_catmull_rom(texture2d<float> t, sampler s, float2 uv)
 	return r;
 }
 
-fragment float4 video_fs(VOut in [[stage_in]],
-                         constant VideoParams &p [[buffer(0)]],
-                         texture2d<float> ty [[texture(0)]],
-                         texture2d<float> tu [[texture(1)]],
-                         texture2d<float> tv [[texture(2)]])
+static float4 shade_video(float2 uv, float2 pix, constant VideoParams &p,
+                          texture2d<float> ty, texture2d<float> tu, texture2d<float> tv)
 {
 	constexpr sampler s(filter::linear, address::clamp_to_edge);
-	float y = sample_catmull_rom(ty, s, in.uv);
-	float2 c = p.planes == 2 ? tu.sample(s, in.uv).rg
-	                         : float2(tu.sample(s, in.uv).r, tv.sample(s, in.uv).r);
+	float y = sample_catmull_rom(ty, s, uv);
+	float2 c = p.planes == 2 ? tu.sample(s, uv).rg
+	                         : float2(tu.sample(s, uv).r, tv.sample(s, uv).r);
 	float3 yuv = float3(y, c) * p.scale.xyz - p.offset.xyz;
 	float3 rgb = float3(dot(p.m0.xyz, yuv), dot(p.m1.xyz, yuv), dot(p.m2.xyz, yuv));
 	if (p.output == 1) {
@@ -239,9 +241,152 @@ fragment float4 video_fs(VOut in [[stage_in]],
 	if (p.transfer == 1) {
 		rgb = tonemap_pq(rgb, p.source_peak);
 		if (p.dither)
-			rgb += dither(in.pos.xy);
+			rgb += dither(pix);
 	}
 	return float4(saturate(rgb), 1.0);
+}
+
+fragment float4 video_fs(VOut in [[stage_in]],
+                         constant VideoParams &p [[buffer(0)]],
+                         texture2d<float> ty [[texture(0)]],
+                         texture2d<float> tu [[texture(1)]],
+                         texture2d<float> tv [[texture(2)]])
+{
+	return shade_video(in.uv, in.pos.xy, p, ty, tu, tv);
+}
+
+// P5M frame generation: the last real picture pushed along its motion
+// (a predicted picture in place of one the PS5 repeated). mv holds, per 8x8
+// block of the 1/4-size luma, where the content went over one real interval,
+// in 1/4-size pixels; scale turns that into uv, alpha is how far along the
+// next interval this picture sits.
+struct GenParams { float2 scale; float alpha; float pad; };
+
+fragment float4 video_gen_fs(VOut in [[stage_in]],
+                             constant VideoParams &p [[buffer(0)]],
+                             constant GenParams &g [[buffer(1)]],
+                             texture2d<float> ty [[texture(0)]],
+                             texture2d<float> tu [[texture(1)]],
+                             texture2d<float> tv [[texture(2)]],
+                             texture2d<float> mv [[texture(3)]])
+{
+	constexpr sampler s(filter::linear, address::clamp_to_edge);
+	const float4 m = mv.sample(s, in.uv);
+	// Where nothing changed between the two real pictures (HUD, a still
+	// background), nothing moves: the Quest's motion mask (dilated a block).
+	const float2 v = m.xy * (g.pad > 0.5 ? 1.0 : smoothstep(0.03, 0.08, m.z));
+	return shade_video(in.uv - v * g.scale * g.alpha, in.pos.xy, p, ty, tu, tv);
+}
+
+kernel void fg_down(texture2d<float, access::sample> y [[texture(0)]],
+                    texture2d<float, access::write> out [[texture(1)]],
+                    uint2 gid [[thread_position_in_grid]])
+{
+	if (gid.x >= out.get_width() || gid.y >= out.get_height())
+		return;
+	constexpr sampler s(filter::linear, address::clamp_to_edge);
+	float2 inv = 1.0 / float2(out.get_width(), out.get_height());
+	float2 c = (float2(gid) + 0.5) * inv;
+	float2 o = inv * 0.25;
+	float v = y.sample(s, c + float2(-o.x, -o.y)).r + y.sample(s, c + float2(o.x, -o.y)).r
+	        + y.sample(s, c + float2(-o.x, o.y)).r + y.sample(s, c + o).r;
+	out.write(float4(v * 0.25), gid);
+}
+
+struct MatchParams { int range; float still_bias; float bad_match; float pad; };
+
+// One thread per 8x8 block of the current 1/4-size luma: the displacement
+// into the previous one with the least SAD, slightly biased to small moves;
+// flat or still blocks (no clear win over standing still) and blocks with
+// no good match (scene cut, things coming into view) stay still.
+kernel void fg_match(texture2d<float, access::read> cur [[texture(0)]],
+                     texture2d<float, access::read> prev [[texture(1)]],
+                     texture2d<float, access::write> mv [[texture(2)]],
+                     constant MatchParams &m [[buffer(0)]],
+                     uint2 b [[thread_position_in_grid]])
+{
+	if (b.x >= mv.get_width() || b.y >= mv.get_height())
+		return;
+	const int2 lim = int2(cur.get_width(), cur.get_height()) - 1;
+	const int2 o = int2(b) * 8;
+	float blk[64];
+	for (int i = 0; i < 64; i++)
+		blk[i] = cur.read(uint2(clamp(o + int2(i & 7, i >> 3), int2(0), lim))).r;
+	float best = 1e9, zero = 0, change = 0;
+	for (int i = 0; i < 64; i++)
+		change = max(change, abs(blk[i] - prev.read(uint2(clamp(o + int2(i & 7, i >> 3), int2(0), lim))).r));
+	int2 bd = int2(0);
+	for (int dy = -m.range; dy <= m.range; dy++) {
+		for (int dx = -m.range; dx <= m.range; dx++) {
+			float sad = 0;
+			const int2 d = int2(dx, dy);
+			for (int i = 0; i < 64; i++)
+				sad += abs(blk[i] - prev.read(uint2(clamp(o + int2(i & 7, i >> 3) + d, int2(0), lim))).r);
+			sad *= 1.0 + 0.004 * float(abs(dx) + abs(dy));
+			if (dx == 0 && dy == 0)
+				zero = sad;
+			if (sad < best) {
+				best = sad;
+				bd = d;
+			}
+		}
+	}
+	// Sub-pixel: a parabola through the SAD on each side of the best match.
+	auto sad_at = [&](int2 d) {
+		float sad = 0;
+		for (int i = 0; i < 64; i++)
+			sad += abs(blk[i] - prev.read(uint2(clamp(o + int2(i & 7, i >> 3) + d, int2(0), lim))).r);
+		return sad;
+	};
+	float2 sub = float2(0);
+	if (m.pad > 0.5) {
+		const float c0 = sad_at(bd);
+		const float xm = sad_at(bd - int2(1, 0)), xp = sad_at(bd + int2(1, 0));
+		const float ym = sad_at(bd - int2(0, 1)), yp = sad_at(bd + int2(0, 1));
+		const float dx2 = xm - 2.0 * c0 + xp, dy2 = ym - 2.0 * c0 + yp;
+		if (dx2 > 1e-5)
+			sub.x = clamp((xm - xp) / (2.0 * dx2), -0.5, 0.5);
+		if (dy2 > 1e-5)
+			sub.y = clamp((ym - yp) / (2.0 * dy2), -0.5, 0.5);
+	}
+	// Content at o+d in the previous picture is at o now: it moved by -d.
+	float2 v = -(float2(bd) + sub);
+	if (zero <= best * (1.0 + m.still_bias) + 64.0 * 0.002 || best / 64.0 > m.bad_match)
+		v = float2(0);
+	mv.write(float4(v, best / 64.0, change), b);
+}
+
+kernel void fg_median(texture2d<float, access::read> in [[texture(0)]],
+                      texture2d<float, access::write> out [[texture(1)]],
+                      uint2 gid [[thread_position_in_grid]])
+{
+	if (gid.x >= out.get_width() || gid.y >= out.get_height())
+		return;
+	const int2 lim = int2(in.get_width(), in.get_height()) - 1;
+	float xs[9], ys[9];
+	float change = 0;
+	int n = 0;
+	for (int dy = -1; dy <= 1; dy++)
+		for (int dx = -1; dx <= 1; dx++) {
+			const float4 t = in.read(uint2(clamp(int2(gid) + int2(dx, dy), int2(0), lim)));
+			const float2 v = t.xy;
+			change = max(change, t.w);
+			xs[n] = v.x;
+			ys[n] = v.y;
+			n++;
+		}
+	for (int i = 1; i < 9; i++) {
+		float x = xs[i], y = ys[i];
+		int j = i - 1;
+		for (; j >= 0 && xs[j] > x; j--)
+			xs[j + 1] = xs[j];
+		xs[j + 1] = x;
+		j = i - 1;
+		for (; j >= 0 && ys[j] > y; j--)
+			ys[j + 1] = ys[j];
+		ys[j + 1] = y;
+	}
+	out.write(float4(xs[4], ys[4], change, 0), gid);
 }
 
 // Upscaled picture (fp16, sRGB-encoded) onto the 8-bit drawable; the dither
@@ -285,6 +430,16 @@ struct VideoFrame
 	VideoParams params = {};
 	CFTimeInterval arrival = 0;          // CACurrentMediaTime() when handed over
 	std::atomic<bool> latency_counted { false };
+	// Frame generation: a real picture keeps its 1/4-size luma; a repeated
+	// one is drawn as gen_src pushed along gen_motion by gen_alpha.
+	id<MTLTexture> fg_luma = nil;
+	std::shared_ptr<VideoFrame> gen_src;
+	bool repeat = false;                 // a copy the PS5 sent (30 fps game at 60)
+	id<MTLTexture> gen_motion = nil;
+	float gen_alpha = 0;
+	unsigned copy_slot = 0;
+	std::atomic<double> immediate_submit { 0 }, immediate_shown { 0 };
+	float gen_scale[2] = {};
 
 	~VideoFrame()
 	{
@@ -410,6 +565,27 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 
 	// MetalFX spatial upscaling of the video (opt-in: CHIAKI_METALFX=1).
 	std::atomic<bool> fx_enabled { false };
+	bool fx_supported = false, fx_env_forced = false;
+	// Frame generation (30 fps games the PS5 streams at 60).
+	std::atomic<bool> fg_enabled { false };
+	std::atomic<bool> prefer_max_refresh { false };
+	id<MTLRenderPipelineState> video_gen_pipeline = nil, video_gen_pipeline_f16 = nil;
+	id<MTLComputePipelineState> fg_down_pso = nil, fg_match_pso = nil, fg_median_pso = nil;
+	std::shared_ptr<VideoFrame> fg_last_real;
+	id<MTLTexture> fg_motion = nil;
+	int64_t fg_last_real_pts = 0, fg_prev_real_pts = 0;
+	double fg_real_bytes = 0;
+	std::atomic<unsigned> stats_fg_generated { 0 }, stats_fg_real { 0 }, stats_fg_repeats { 0 };
+	std::atomic<unsigned> stats_copies_dropped { 0 }, stats_fg_timed { 0 };
+	std::atomic<double> immediate_delay { 0.005 };
+	std::atomic<unsigned> ab_window { 0 };
+	std::mutex fg_mutex, fg_input_mutex;
+	p5m::display::FrameCadence cadence;
+	// Protected by state_mutex. Even IDs are received, odd IDs are half steps.
+	p5m::display::HalfStep half_step;
+	uint64_t last_link_source = 0;
+	std::shared_ptr<VideoFrame> link_prediction;
+	id<MTLCommandBuffer> fg_pending = nil; // motion pass waiting for its picture's drawing
 	std::atomic<bool> fx_scaler_active { false };
 	id<MTLFXSpatialScaler> fx_scaler;
 	id<MTLTexture> fx_in, fx_out;
@@ -495,7 +671,7 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 	// presentedTime as a mean, so the flips spread around the vblank into the
 	// black bars on both sides.
 	// CHIAKI_TEAR_STEER=0 turns it off, CHIAKI_TEAR_OFFSET_US moves the aim.
-	bool steer_enabled = false;
+	std::atomic<bool> steer_enabled { false };
 	double steer_offset = 0;
 	static constexpr double steer_late_ok = 0.0006; // past the vblank: top black bar
 	CVDisplayLinkRef cv_link = nullptr;
@@ -516,7 +692,7 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 	// layout, pick when to present so the most flips land in black:
 	// steer_latency (seconds before the vblank to present).
 	std::mutex aim_mutex;
-	double aim_samples[128] = {};
+	std::array<double, 128> aim_samples = {};
 	unsigned aim_count = 0, aim_next = 0, aim_since = 0;
 	std::atomic<double> steer_latency { 0 };   // 0 = not learned yet (use flip_latency)
 	std::atomic<double> black_top_frac { 0 }, black_bottom_frac { 0 };
@@ -534,32 +710,9 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 		const double period = vblank_period.load();
 		const double T = black_top_frac.load() * period;     // black time after the vblank
 		const double B = black_bottom_frac.load() * period;  // black time before it
-		double lo = 1, hi = 0;
-		for (unsigned i = 0; i < aim_count; i++) {
-			lo = std::min(lo, aim_samples[i]);
-			hi = std::max(hi, aim_samples[i]);
-		}
-		// Present at vblank + c; flip phase = c + delay. Best c, 0.1 ms steps;
-		// among ties the middle one (margin on both sides).
-		unsigned best = 0;
-		double best_lo = 0, best_hi = 0;
-		for (double c = -B - hi; c <= T - lo + 1e-9; c += 0.0001) {
-			unsigned in = 0;
-			for (unsigned i = 0; i < aim_count; i++) {
-				const double ph = c + aim_samples[i];
-				in += ph >= -B && ph <= T;
-			}
-			if (in > best) {
-				best = in;
-				best_lo = best_hi = c;
-			} else if (in == best) {
-				best_hi = c;
-			}
-		}
-		if (best > 0)
-			steer_latency.store(-(best_lo + best_hi) / 2);
+		steer_latency.store(p5m::display::guidedFlipLead(aim_samples, aim_count, B, T));
 	}
-	std::atomic<int> hold_limit { 30 };
+	std::atomic<int> hold_limit { 10 };
 	// Diagnostics for the "picture stops updating" bug: drawables the
 	// display never showed, and GPU errors.
 	std::atomic<unsigned> stats_not_shown { 0 };
@@ -577,6 +730,7 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 	std::atomic<uint64_t> stats_flip_min_us { UINT64_MAX };
 	std::atomic<unsigned> stats_flip_count { 0 };
 	double last_slot = 0; // present thread only
+	double last_real_slot = 0; // the last picture that was not a copy
 	unsigned held_run = 0;
 	std::atomic<unsigned> stats_slot_held { 0 }, stats_slot_skipped { 0 }, stats_slot_dropped { 0 };
 	// Presentation clock for steered presents (present thread only).
@@ -914,7 +1068,10 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 			no_drawable,
 			presents ? drawable_wait_sum / 1000.0 / presents : 0.0, drawable_wait_max / 1000.0,
 			gpu_n ? gpu_sum / 1000.0 / gpu_n : 0.0, gpu_max / 1000.0,
-			fx_scaler_active.load() && fx_enabled ? ", MetalFX on" : "");
+			qUtf8Printable(QString(fx_scaler_active.load() && fx_enabled ? ", MetalFX on" : "")
+				+ QString::asprintf(", rule %s, framegen %s real %u repeats %u generated %u, copies dropped %u, timed predictions %u",
+					getenv("P5M_AB") ? ((ab_window.fetch_add(1) & 1) ? "old/B" : "new/A") : "new", fg_enabled.load() ? "on" : "off",
+					stats_fg_real.exchange(0), stats_fg_repeats.exchange(0), stats_fg_generated.exchange(0), stats_copies_dropped.exchange(0), stats_fg_timed.exchange(0))));
 	}
 	id<MTLTexture> overlay;
 	QSize pixel_size;
@@ -963,10 +1120,20 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 		desc.fragmentFunction = [library newFunctionWithName:@"present_fs"];
 		present_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
 
+		desc.fragmentFunction = [library newFunctionWithName:@"video_gen_fs"];
+		video_gen_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+
 		desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
 		desc.fragmentFunction = [library newFunctionWithName:@"video_fs"];
 		video_pipeline_f16 = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+		desc.fragmentFunction = [library newFunctionWithName:@"video_gen_fs"];
+		video_gen_pipeline_f16 = [device newRenderPipelineStateWithDescriptor:desc error:&error];
 		desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		fg_down_pso = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"fg_down"] error:&error];
+		fg_match_pso = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"fg_match"] error:&error];
+		fg_median_pso = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"fg_median"] error:&error];
+		if (!video_gen_pipeline || !video_gen_pipeline_f16 || !fg_down_pso || !fg_match_pso || !fg_median_pso)
+			qCWarning(chiakiGui) << "Metal renderer: frame generation unavailable";
 
 		// Qt Quick renders premultiplied alpha.
 		desc.fragmentFunction = [library newFunctionWithName:@"overlay_fs"];
@@ -1064,11 +1231,8 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 				QuadParams quad = { { -1, 1, 1, -1 }, { uv[0], uv[1], uv[2], uv[3] } };
 				VideoParams params = video->params;
 				params.dither = 0;
-				[enc setRenderPipelineState:video_pipeline_f16];
 				[enc setVertexBytes:&quad length:sizeof(quad) atIndex:0];
-				[enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
-				for (int i = 0; i < 3; i++)
-					[enc setFragmentTexture:video->tex[i] atIndex:i];
+				bindVideo(enc, *video, params, true);
 				[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 				[enc endEncoding];
 				[fx_scaler encodeToCommandBuffer:cmd];
@@ -1129,10 +1293,7 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 				params.dither = hdr_target ? 0 : 1;
 				params.output = hdr_target ? 1 : 0;
 				params.output_peak = hdr_headroom.load();
-				[enc setRenderPipelineState:hdr_target ? video_pipeline_f16 : video_pipeline];
-				[enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
-				for (int i = 0; i < 3; i++)
-					[enc setFragmentTexture:video->tex[i] atIndex:i];
+				bindVideo(enc, *video, params, hdr_target);
 			}
 			[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 		}
@@ -1151,6 +1312,11 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 			last_submit_us.store(nowUs());
 		}
 		const CFTimeInterval submit_time = CACurrentMediaTime();
+		const bool immediate = queued && !wanted_sync && !steer;
+		if (immediate && video && !video->repeat) {
+			double unset = 0;
+			video->immediate_submit.compare_exchange_strong(unset, submit_time);
+		}
 		// When the present call went out (steered: after the GPU and the wait).
 		auto present_call = std::make_shared<std::atomic<double>>(0.0);
 		auto lifetime = presented_lifetime;
@@ -1162,17 +1328,30 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 			const CFTimeInterval on_screen = shown.presentedTime;
 			{
 				std::lock_guard<std::mutex> metrics(impl->presentation_stats_mutex);
-				if (on_screen > 0 && video)
-					impl->presentation_stats.record(video->presentation_id, on_screen,
-						impl->vblank_period.load(), !impl->variable_refresh.load());
+				if (on_screen > 0 && video) {
+					const double period = impl->vblank_period.load();
+					const bool fixed = !impl->variable_refresh.load();
+					const double interval = impl->presentation_stats.record(video->presentation_id, on_screen, period, fixed);
+					if (interval > 0 && interval < 0.25) {
+						p5m_live_timing(P5M_LIVE_PRESENT_INTERVAL, uint64_t(interval * 1e6));
+						if (fixed && period > 0) {
+							const long refreshes = std::lround(interval / period);
+							if (refreshes > 1)
+								p5m_live_count(P5M_LIVE_FRAMES_REPEATED, unsigned(refreshes - 1));
+						}
+					}
+				}
 				else
 					impl->presentation_stats.interrupt();
 			}
-			if (on_screen <= 0)
+			if (on_screen <= 0) {
 				impl->stats_not_shown++;
+				p5m_live_count(P5M_LIVE_FRAMES_NOT_SHOWN, 1);
+			}
 			if (on_screen > 0) {
 				addSample(impl->stats_screen_sum_us, impl->stats_screen_max_us, impl->stats_screen_count,
 				          uint64_t(std::max(0.0, on_screen - submit_time) * 1e6));
+				p5m_live_timing(P5M_LIVE_SUBMIT_TO_SCREEN, uint64_t(std::max(0.0, on_screen - submit_time) * 1e6));
 				const double called = present_call->load();
 				// Aprendizado de mira só no experimento guiado; imediato não precisa calibrar.
 				if (no_vsync && steer && called > 0) {
@@ -1206,9 +1385,27 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 					uint64_t prev = impl->stats_phase_max_us.load();
 					while (dist > prev && !impl->stats_phase_max_us.compare_exchange_weak(prev, dist)) {}
 				}
-				if (video && !video->latency_counted.exchange(true))
-					addSample(impl->stats_glass_sum_us, impl->stats_glass_max_us, impl->stats_glass_count,
-					          uint64_t(std::max(0.0, on_screen - video->arrival) * 1e6));
+				if (video && !video->latency_counted.exchange(true)) {
+					if (immediate && !video->repeat) {
+						video->immediate_shown.store(on_screen);
+						const double delay = on_screen - submit_time;
+						if (delay > 0 && delay < 0.015)
+							impl->immediate_delay.store(0.9 * impl->immediate_delay.load() + 0.1 * delay);
+					}
+					// Latency of real pictures only: a copy of one (or our
+					// prediction in its place) says nothing about how fast
+					// the game answers.
+					if (!video->repeat) {
+						addSample(impl->stats_glass_sum_us, impl->stats_glass_max_us, impl->stats_glass_count,
+						          uint64_t(std::max(0.0, on_screen - video->arrival) * 1e6));
+						p5m_live_timing(P5M_LIVE_DECODED_TO_SCREEN, uint64_t(std::max(0.0, on_screen - video->arrival) * 1e6));
+					}
+					p5m_live_count(P5M_LIVE_FRAMES_SHOWN, 1);
+					if (video->gen_src) {
+						impl->stats_fg_generated++;
+						p5m_live_count(P5M_LIVE_FRAMES_GENERATED, 1);
+					}
+				}
 			}
 			if (!queued)
 				return;
@@ -1227,17 +1424,31 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 			// The GPU time (MetalFX: 5 ms, up to 10) varies too much to aim
 			// through it: present only once the picture is drawn.
 			const double arrival = video ? video->arrival : 0;
+			const bool expendable = video && video->repeat;
+			const bool generated = video && video->gen_src;
 			id<CAMetalDrawable> to_show = drawable;
 			[cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
 				const double ready = CACurrentMediaTime();
-				keep_alive->postPresent([keep_alive, to_show, on_shown, present_call, arrival, ready] {
-					keep_alive->presentSteered(to_show, on_shown, present_call, arrival, ready);
+				keep_alive->postPresent([keep_alive, to_show, on_shown, present_call, arrival, ready, expendable, generated] {
+					keep_alive->presentSteered(to_show, on_shown, present_call, arrival, ready, expendable, generated);
 				});
 			}];
 		} else {
 			[drawable addPresentedHandler:on_shown];
 			present_call->store(submit_time);
-			[cmd presentDrawable:drawable];
+			double target_time = 0;
+			if (immediate && video && video->gen_src && video->copy_slot) {
+				const auto &src = video->gen_src;
+				target_time = p5m::display::predictionTarget(submit_time,
+					src->immediate_submit.load(), src->immediate_shown.load(),
+					immediate_delay.load(), source_fps.load(), video->copy_slot);
+			}
+			if (target_time > 0) {
+				stats_fg_timed++;
+				[cmd presentDrawable:drawable atTime:target_time];
+			} else {
+				[cmd presentDrawable:drawable];
+			}
 		}
 		[cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
 			Impl *impl = keep_alive.get();
@@ -1248,6 +1459,7 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 			const double gpu = done.GPUEndTime - done.GPUStartTime;
             if (gpu > 0) {
                 addSample(impl->stats_gpu_sum_us, impl->stats_gpu_max_us, impl->stats_gpu_count, uint64_t(gpu * 1e6));
+                p5m_live_timing(P5M_LIVE_GPU, uint64_t(gpu * 1e6));
                 std::lock_guard<std::mutex> timing(impl->deadline_mutex);
                 // Inclui encode na CPU e espera pela fila compartilhada com o Qt,
                 // não apenas GPUStart -> End (que subestimaria a folga necessária).
@@ -1257,21 +1469,217 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
             if (render_target > 0 && done.GPUEndTime > render_target)
                 impl->deadline_late++;
 		}];
+		if (video && video->gen_src)
+			flushFrameGen(); // its motion pass must run first
+		else if (fg_enabled.load()) {
+			// After the drawing is done, so the two never share the GPU.
+			auto fg_owner = keep_alive;
+			[cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+				fg_owner->flushFrameGen();
+			}];
+		}
 		[cmd commit];
 		return true;
+	}
+
+	// The motion pass of the last real picture goes to the GPU after that
+	// picture is drawn: only the copy 16 ms later needs it, and ahead of the
+	// drawing it added 3.5 ms to every real picture (bench, 18/12/2026).
+	void flushFrameGen()
+	{
+		// Publish the empty slot only after submission. A concurrent draw
+		// must never sample a motion texture before its producer is queued.
+		std::lock_guard<std::mutex> lock(fg_mutex);
+		[fg_pending commit];
+		fg_pending = nil;
 	}
 
 	// Runs on the present thread once the GPU has drawn the picture: hold it until
 	// the flip lands on the vblank (a flip just past one is fine: the cut
 	// lands in the top black bar), then present.
+	// Picks the pipeline and planes for a picture: a predicted one samples
+	// the last real picture through its motion field.
+	void bindVideo(id<MTLRenderCommandEncoder> enc, const VideoFrame &video, const VideoParams &params, bool f16)
+	{
+		const bool gen = video.gen_src && video.gen_motion && video_gen_pipeline;
+		const VideoFrame &pic = gen ? *video.gen_src : video;
+		[enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
+		for (int i = 0; i < 3; i++)
+			[enc setFragmentTexture:pic.tex[i] atIndex:i];
+		if (gen) {
+			const float g[4] = { video.gen_scale[0], video.gen_scale[1], video.gen_alpha, 0 };
+			[enc setRenderPipelineState:f16 ? video_gen_pipeline_f16 : video_gen_pipeline];
+			[enc setFragmentBytes:g length:sizeof(g) atIndex:1];
+			[enc setFragmentTexture:video.gen_motion atIndex:3];
+		} else {
+			[enc setRenderPipelineState:f16 ? video_pipeline_f16 : video_pipeline];
+		}
+	}
+
+	static int envInt(const char *name, int fallback)
+	{
+		const char *e = getenv(name);
+		return e ? atoi(e) : fallback;
+	}
+
+	// Frame generation. The PS5 streams a 30 fps game at 60 by sending each
+	// picture twice: the second is a few KB against ~80 KB (GTA V, 18/12/2026).
+	// Real pictures get their motion measured on the GPU (1/4-size luma,
+	// 8x8 blocks, +-8 search, 3x3 median: the best of the lab runs); a
+	// repeated one is replaced by the last real one pushed along that motion,
+	// by its position in a stable cadence. Irregular copies pass through.
+	// Extrapolation uses only pictures already available.
+	void fgProcess(const std::shared_ptr<VideoFrame> &v, AVFrame *frame)
+	{
+		const bool gen_on = fg_enabled.load() && fg_down_pso && fg_match_pso && fg_median_pso
+			&& video_gen_pipeline && video_gen_pipeline_f16 && v->tex[0];
+		if (!gen_on)
+			fg_motion = nil;
+		const int64_t bytes = int64_t(intptr_t(frame->opaque));
+		const int64_t pts = frame->pts;
+		if (bytes <= 0 || pts == AV_NOPTS_VALUE) {
+			cadence = {};
+			fg_last_real.reset();
+			fg_motion = nil;
+			return;
+		}
+		const int64_t dur = frame->duration > 0 ? frame->duration : 1;
+		const bool same = fg_last_real && fg_last_real->width == v->width && fg_last_real->height == v->height;
+		if (!same || pts <= fg_last_real_pts || v->arrival - fg_last_real->arrival > 0.15) {
+			cadence = {};
+			fg_motion = nil;
+			fg_real_bytes = 0;
+			fg_last_real_pts = fg_prev_real_pts = pts;
+		}
+		const int64_t since = pts - fg_last_real_pts;
+		const int64_t interval = fg_last_real_pts - fg_prev_real_pts;
+		// Against the last real picture, not an average: replayed on the GTA
+		// captures (5600 pictures), 40% of it caught 99.6% of the repeats with
+		// under 1% false; an average of real sizes missed over a third in
+		// scenes that send smaller pictures.
+		static const double small_frac = envInt("P5M_FG_SMALL_PCT", 40) / 100.0;
+		const bool small = fg_real_bytes > 0 && double(bytes) < fg_real_bytes * small_frac;
+		// A run of small pictures longer than two intervals is a still scene
+		// sent small, not repeats: take it as real again.
+		if (small && same && since > 0 && since <= std::max<int64_t>(2 * interval, 2 * dur)) {
+			stats_fg_repeats++;
+			v->repeat = true;
+			cadence.observe(true, pts, dur);
+			if (gen_on && cadence.replaceCopy() && fg_motion && interval > 0 && interval <= 4 * dur) {
+				v->gen_src = fg_last_real;
+				v->copy_slot = unsigned(std::lround(double(since) / dur));
+				v->gen_motion = fg_motion;
+				v->gen_alpha = float(std::min(1.0, double(since) / double(interval)));
+				v->gen_scale[0] = 1.0f / float(fg_last_real->fg_luma.width);
+				v->gen_scale[1] = 1.0f / float(fg_last_real->fg_luma.height);
+			}
+			return;
+		}
+		cadence.observe(false, pts, dur);
+		fg_real_bytes = double(bytes);
+		stats_fg_real++;
+		// Stable 60 on a 60 Hz panel has no slots to fill. Skip the motion
+		// pass until a copy breaks the streak or high refresh is active.
+		const bool high = prefer_max_refresh.load() && variable_refresh.load() && vsync_enabled.load();
+		if (!gen_on || (cadence.fullRate() && !high)) {
+			fg_motion = nil;
+			fg_last_real = v;
+			fg_prev_real_pts = fg_last_real_pts;
+			fg_last_real_pts = pts;
+			return;
+		}
+		const NSUInteger qw = std::max(8, (v->width + 3) / 4), qh = std::max(8, (v->height + 3) / 4);
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+			width:qw height:qh mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		td.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> luma = [device newTextureWithDescriptor:td];
+		id<MTLCommandBuffer> cmd = [queue commandBuffer];
+		if (!luma || !cmd) {
+			fg_motion = nil;
+			fg_last_real.reset();
+			return;
+		}
+		id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+		if (!ce) {
+			fg_motion = nil;
+			fg_last_real.reset();
+			return;
+		}
+		[ce setComputePipelineState:fg_down_pso];
+		[ce setTexture:v->tex[0] atIndex:0];
+		[ce setTexture:luma atIndex:1];
+		[ce dispatchThreads:MTLSizeMake(qw, qh, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+		id<MTLTexture> motion = nil;
+		if (same && fg_last_real->fg_luma && since > 0 && since <= 4 * dur) {
+			const NSUInteger bw = (qw + 7) / 8, bh = (qh + 7) / 8;
+			MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+				width:bw height:bh mipmapped:NO];
+			md.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+			md.storageMode = MTLStorageModePrivate;
+			id<MTLTexture> raw = [device newTextureWithDescriptor:md];
+			motion = [device newTextureWithDescriptor:md];
+			if (!raw || !motion) {
+				[ce endEncoding];
+				fg_motion = nil;
+				fg_last_real.reset();
+				return;
+			}
+			static const float bad = envInt("P5M_FG_BAD_PERMILLE", 100) / 1000.0f;
+			const struct { int range; float still_bias; float bad_match; float pad; } mp = {
+				// Sub-pixel on: +0.5 dB on GTA V driving (whole-step check,
+				// p5m-fgcheck --dedup), nothing on the 720p clip.
+				std::clamp(envInt("P5M_FG_RANGE", 8), 1, 32), 0.03f, bad, float(envInt("P5M_FG_SUBPIXEL", 1)) };
+			[ce setComputePipelineState:fg_match_pso];
+			[ce setTexture:luma atIndex:0];
+			[ce setTexture:fg_last_real->fg_luma atIndex:1];
+			[ce setTexture:raw atIndex:2];
+			[ce setBytes:&mp length:sizeof(mp) atIndex:0];
+			[ce dispatchThreads:MTLSizeMake(bw, bh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+			[ce setComputePipelineState:fg_median_pso];
+			[ce setTexture:raw atIndex:0];
+			[ce setTexture:motion atIndex:1];
+			[ce dispatchThreads:MTLSizeMake(bw, bh, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		}
+		[ce endEncoding];
+		{
+			std::lock_guard<std::mutex> lock(fg_mutex);
+			[fg_pending commit];
+			fg_pending = cmd;
+		}
+		v->fg_luma = luma;
+		if (high && cadence.fullRate())
+			v->gen_motion = motion;
+		fg_motion = motion;
+		fg_prev_real_pts = motion ? fg_last_real_pts : pts;
+		fg_last_real = v;
+		fg_last_real_pts = pts;
+	}
+
 	void presentSteered(id<CAMetalDrawable> drawable, void (^on_shown)(id<MTLDrawable>),
-	                    std::shared_ptr<std::atomic<double>> present_call, double arrival, double ready)
+	                    std::shared_ptr<std::atomic<double>> present_call, double arrival, double ready,
+	                    bool expendable = false, bool generated = false)
 	{
 		const double learned = steer_latency.load();
 		const double aim = learned > 0 ? learned : flip_latency.load();
 		const double period = vblank_period.load();
 		// The learned aim already holds its margins: present late only a hair.
-		const double late_ok = learned > 0 ? 0.0002 : steer_late_ok;
+		// P5M_TEAR_LATE_OK_US (bench): how far past the vblank a flip may land
+		// (the cut then sits in the top band of the screen) instead of
+		// waiting a whole refresh.
+		static const double late_ok_env = getenv("P5M_TEAR_LATE_OK_US") ? atof(getenv("P5M_TEAR_LATE_OK_US")) / 1e6 : -1;
+		// 1.5 ms past the vblank: A/B on the PS5 (18/12/2026, 60 fps content)
+		// 27.5 against 29.4 ms with more cuts hidden in black (97 against
+		// 92%): the old 0.2 ms made a picture that missed by a hair wait a
+		// whole refresh.
+		double late_ok = late_ok_env >= 0 ? late_ok_env : learned > 0 ? 0.0015 : steer_late_ok;
+		// P5M_AB=late:<us> (testing): odd 10 s windows use that late margin.
+		static const char *ab_mode = getenv("P5M_AB");
+		static const double ab_late = ab_mode && !strncmp(ab_mode, "late:", 5) ? atof(ab_mode + 5) / 1e6 : -1;
+		static const int ab_hold = ab_mode && !strncmp(ab_mode, "hold:", 5) ? atoi(ab_mode + 5) : -1;
+		const int limit = ab_hold >= 0 && (ab_window.load() & 1) ? ab_hold : hold_limit.load();
+		if (ab_late >= 0 && (ab_window.load() & 1))
+			late_ok = ab_late;
 		auto earliest = [&](double t) {
 			const double ph = vblankPhase(t);
 			return t + (ph > late_ok ? period - ph : ph < 0 ? -ph : 0);
@@ -1292,8 +1700,20 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 		// gave 8 drops + 12 repeats per 10 s, 30 gave 2.4 + 6.3 for +3 ms;
 		// clocks with a jitter buffer (percentile or worst-case sized) did
 		// worse on both counts.
-		if (last_slot > 0 && slot - last_slot < 0.5) {
-			double next = last_slot + period;
+		// A real picture follows the last real one: a copy or prediction
+		// held into a refresh never pushes the next real picture back (if
+		// both land in one refresh, the real one simply replaces it).
+		// P5M_AB=1 (testing): every other 10 s window runs the old rule
+		// (copies held like any picture), to compare both on one session.
+		static const bool ab = getenv("P5M_AB") && !strncmp(getenv("P5M_AB"), "rule", 4);
+		const bool old_rule = ab && (ab_window.load() & 1);
+		if (old_rule) {
+			expendable = false;
+			generated = false;
+		}
+		const double ref_slot = expendable || old_rule ? last_slot : last_real_slot;
+		if (ref_slot > 0 && slot - ref_slot < 0.5) {
+			double next = ref_slot + period;
 			next -= vblankPhase(next);
 			if (slot < next - period / 2) {
 				if (next - slot > period * 1.5) {
@@ -1303,12 +1723,32 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 					// (Dropping whenever a newer picture waited behind made
 					// every hold a drop: 20+ per 10 s.)
 					stats_slot_dropped++;
+					p5m_live_count(P5M_LIVE_FRAMES_DROPPED, 1);
 					discardSteered();
 					return;
 				}
-				if (++held_run > unsigned(hold_limit.load())) {
+				// A copy the PS5 sent (or our prediction of one) that would
+				// share a refresh: drop it, never hold it. Holding it pushed
+				// every later picture a refresh late, until the hold limit
+				// dropped one half a second later (GTA V, 18/12/2026: 386
+				// held per 10 s, low latency at 34 ms, as slow as VSync).
+				// The next real picture then lands in its own refresh.
+				static const bool drop_copies = !getenv("P5M_HOLD_COPIES");
+				if (expendable && generated) {
+					// A prediction: worth showing, so take the next refresh.
+					slot = next;
+					stats_slot_held++;
+				} else if (drop_copies && expendable) {
 					held_run = 0;
 					stats_slot_dropped++;
+					stats_copies_dropped++;
+					p5m_live_count(P5M_LIVE_FRAMES_DROPPED, 1);
+					discardSteered();
+					return;
+				} else if (++held_run > unsigned(limit)) {
+					// Catch up by presenting immediately. Only count a drop
+					// if macOS actually reports an unshown drawable.
+					held_run = 0;
 				} else {
 					slot = next;
 					stats_slot_held++;
@@ -1321,6 +1761,8 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 		}
 		slot = std::max(slot, earliest(flip)); // cannot go back in time
 		last_slot = slot;
+		if (!expendable)
+			last_real_slot = slot;
 		const double wait = std::max(0.0, slot - flip);
 		if (wait > 0) {
 			const uint64_t target = mach_absolute_time() + secondsToMach(wait);
@@ -1388,13 +1830,41 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 		QSize size;
 		{
 			std::lock_guard<std::mutex> lock(state_mutex);
-			if (!dirty) {
-				// Sem novidade, suspende também os callbacks. render() acorda o link.
+			v = want_video ? video : nullptr;
+			const double fps = source_fps.load();
+			const bool high = v && v->gen_motion && !v->repeat && fg_enabled.load()
+				&& prefer_max_refresh.load() && vsync_enabled.load() && pacing_policy.variableRefresh
+				&& p5m::display::HalfStep::supported(fps, pacing_policy.preferredFramesPerSecond);
+			const bool predict = high && half_step.due(v->presentation_id, update.targetTimestamp, fps);
+			half_step = {};
+			if (!dirty && !predict) {
 				display_link.paused = YES;
 				return;
 			}
 			dirty = false;
-			v = want_video ? video : nullptr;
+			if (!high || v->presentation_id != last_link_source)
+				link_prediction.reset();
+			if (predict) {
+				auto mid = std::make_shared<VideoFrame>();
+				mid->gen_src = v;
+				mid->gen_motion = v->gen_motion;
+				mid->gen_alpha = 0.5f;
+				mid->gen_scale[0] = 1.0f / float(v->fg_luma.width);
+				mid->gen_scale[1] = 1.0f / float(v->fg_luma.height);
+				mid->params = v->params;
+				mid->width = v->width;
+				mid->height = v->height;
+				mid->sar = v->sar;
+				mid->arrival = v->arrival;
+				mid->repeat = true;
+				mid->presentation_id = v->presentation_id + 1;
+				link_prediction = std::move(mid);
+			}
+			if (high && last_link_source != v->presentation_id)
+				half_step = {v->presentation_id, update.targetTimestamp};
+			last_link_source = v ? v->presentation_id : 0;
+			if (link_prediction)
+				v = link_prediction;
 			overlay_on = want_overlay;
 			fit = want_fit;
 			zoom = want_zoom;
@@ -1406,6 +1876,9 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 				// Formato antigo ou drawable indisponível: repetir no próximo callback,
 				// mesmo que o stream esteja parado e não venha outro quadro.
 				std::lock_guard<std::mutex> lock(state_mutex);
+				half_step = {};
+				link_prediction.reset();
+				last_link_source = 0;
 				dirty = true;
 			}
 		}
@@ -1424,7 +1897,7 @@ struct MetalRenderer::Impl : std::enable_shared_from_this<MetalRenderer::Impl>
 		if (current.minimum != wanted.minimum || current.maximum != wanted.maximum ||
 		    current.preferred != wanted.preferred)
 			display_link.preferredFrameRateRange = wanted;
-		display_link.paused = !(use_display_link.load() && dirty);
+		display_link.paused = !(use_display_link.load() && (dirty || half_step.source));
 	}
 
 	void requestDisplayLinkControl() API_AVAILABLE(macos(14.0))
@@ -1725,7 +2198,9 @@ std::unique_ptr<MetalRenderer> MetalRenderer::create(QWindow *window)
 	// present; the Catmull-Rom enlarge in video_fs costs ~2.4 ms less and looked
 	// the same on the 13" panel (04/10/2026).
 	const bool fx_wanted = fx_env && fx_env[0] == '1';
-	d->fx_enabled = fx_wanted && [MTLFXSpatialScalerDescriptor supportsDevice:d->device];
+	d->fx_supported = [MTLFXSpatialScalerDescriptor supportsDevice:d->device];
+	d->fx_env_forced = fx_wanted;
+	d->fx_enabled = fx_wanted && d->fx_supported;
 	qCInfo(chiakiGui) << "Metal renderer: MetalFX spatial upscaling"
 	                  << (d->fx_enabled ? "on" : fx_wanted ? "unsupported" : "off (CHIAKI_METALFX=1 turns it on)");
 
@@ -1830,6 +2305,8 @@ std::unique_ptr<MetalRenderer> MetalRenderer::create(QWindow *window)
 					impl->dirty = true;
 					refresh_needed = true;
 				}
+				if (policy.variableRefresh && impl->prefer_max_refresh.load())
+					policy.preferredFramesPerSecond = policy.maximumFramesPerSecond;
 				impl->pacing_policy = policy;
 			}
 			impl->variable_refresh.store(policy.variableRefresh);
@@ -1956,6 +2433,8 @@ QSize MetalRenderer::pixelSize() const
 
 void MetalRenderer::setHoldLimit(int pictures)
 {
+	if (const char *e = getenv("P5M_HOLD_LIMIT"))
+		pictures = atoi(e);
 	d->hold_limit.store(qMax(1, pictures));
 }
 
@@ -1982,6 +2461,45 @@ void MetalRenderer::setSourceFrameRate(double fps)
 {
 	if (std::isfinite(fps) && fps > 0.0)
 		d->source_fps.store(fps);
+}
+
+void MetalRenderer::setMetalFx(bool enabled)
+{
+	std::lock_guard<std::mutex> encoding(d->encode_mutex);
+	const bool on = (enabled || d->fx_env_forced) && d->fx_supported;
+	if (d->fx_enabled.exchange(on) != on) {
+		qCInfo(chiakiGui) << "Metal renderer: MetalFX spatial upscaling" << (on ? "on" : "off");
+		std::lock_guard<std::mutex> state(d->state_mutex);
+		d->dirty = true;
+	}
+}
+
+void MetalRenderer::setHighRefresh(bool enabled)
+{
+	if (const char *e = getenv("P5M_HIGH_REFRESH"))
+		enabled = atoi(e) != 0;
+	if (d->prefer_max_refresh.exchange(enabled) != enabled) {
+		qCInfo(chiakiGui) << "Metal renderer: high refresh" << (enabled ? "on" : "off");
+		std::lock_guard<std::mutex> state(d->state_mutex);
+		d->dirty = true;
+	}
+}
+
+void MetalRenderer::setFrameGen(bool enabled)
+{
+	if (const char *e = getenv("P5M_FRAMEGEN"))
+		enabled = atoi(e) != 0;
+	if (d->fg_enabled.exchange(enabled) != enabled)
+		qCInfo(chiakiGui) << "Metal renderer: frame generation" << (enabled ? "on" : "off");
+}
+
+void MetalRenderer::setTearSteer(bool enabled)
+{
+	std::lock_guard<std::mutex> encoding(d->encode_mutex);
+	if (enabled && !d->present_thread.joinable())
+		d->startPresentThread();
+	if (d->steer_enabled.exchange(enabled) != enabled)
+		qCInfo(chiakiGui) << "Metal renderer: guided tearing" << (enabled ? "on" : "off");
 }
 
 void MetalRenderer::setVSync(bool enabled)
@@ -2047,8 +2565,14 @@ bool MetalRenderer::setVideoFrame(AVFrame *frame)
 	if (frame->sample_aspect_ratio.num > 0 && frame->sample_aspect_ratio.den > 0)
 		v->sar = av_q2d(frame->sample_aspect_ratio);
 	v->arrival = CACurrentMediaTime();
+	std::lock_guard<std::mutex> input(d->fg_input_mutex);
+	@autoreleasepool {
+		// The descriptors and command buffers it makes are autoreleased, and
+		// this thread's pool is not drained per picture: 2 MB a minute leaked.
+		d->fgProcess(v, frame);
+	}
 	std::lock_guard<std::mutex> lock(d->state_mutex);
-	v->presentation_id = ++d->next_video_id;
+	v->presentation_id = (++d->next_video_id) * 2;
 	d->video = std::move(v);
 	return true;
 }
@@ -2056,8 +2580,15 @@ bool MetalRenderer::setVideoFrame(AVFrame *frame)
 void MetalRenderer::clearVideo()
 {
 	{
+		std::lock_guard<std::mutex> input(d->fg_input_mutex);
+		d->cadence = {};
+		d->fg_motion = nil;
+		d->fg_last_real.reset();
+		d->flushFrameGen();
 		std::lock_guard<std::mutex> lock(d->state_mutex);
 		d->video.reset();
+		d->half_step = {};
+		d->link_prediction.reset();
 		d->dirty = true;
 	}
 	if (d->texture_cache)
@@ -2079,9 +2610,12 @@ bool MetalRenderer::render(bool draw_video, bool draw_overlay, Fit fit, float zo
             d->vsync_enabled.load(), d->display_link_override, d->deadline_enabled,
             draw_video && d->video != nullptr);
         d->pacing_policy.useDisplayLink = use_link;
+		// High refresh: the display's top rate (120 Hz on ProMotion), so a new
+		// picture waits at most 8.3 ms for its refresh instead of 16.7.
 		if (d->pacing_policy.variableRefresh)
-			d->pacing_policy.preferredFramesPerSecond = std::clamp(d->source_fps.load(),
-				d->pacing_policy.minimumFramesPerSecond, d->pacing_policy.maximumFramesPerSecond);
+			d->pacing_policy.preferredFramesPerSecond = d->prefer_max_refresh.load()
+				? d->pacing_policy.maximumFramesPerSecond
+				: std::clamp(d->source_fps.load(), d->pacing_policy.minimumFramesPerSecond, d->pacing_policy.maximumFramesPerSecond);
 	}
 	// Parar fora de encode_mutex: um callback já em andamento precisa sair
 	// antes de invalidate devolver a camada à apresentação direta.

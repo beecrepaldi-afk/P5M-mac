@@ -111,7 +111,7 @@ static void LogCb(ChiakiLogLevel level, const char *msg, void *user)
 	SessionLogPrivate::Log(log, level, msg);
 }
 
-#define KEEP_LOG_FILES_COUNT 5
+#define KEEP_LOG_FILES_COUNT 40 // P5M: long test days with several sessions; logs are small
 
 QString GetLogBaseDir()
 {

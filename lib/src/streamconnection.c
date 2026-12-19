@@ -3,6 +3,7 @@
 
 #include "chiaki/common.h"
 #include <chiaki/streamconnection.h>
+#include <chiaki/p5mlivestats.h>
 #include <chiaki/session.h>
 #include <chiaki/launchspec.h>
 #include <chiaki/base64.h>
@@ -10,6 +11,8 @@
 #include <chiaki/video.h>
 
 #include <string.h>
+
+void p5m_senkusha_stream_up(void); // session.c
 #include <stdio.h>
 #include <stdlib.h>
 #include <inttypes.h>
@@ -56,6 +59,7 @@ static void p5m_bitrate_janela(ChiakiStreamConnection *sc, int32_t alvo, double 
 	if(alvo > alvo_sessao) alvo_sessao = alvo;
 	if(medido > medido_max) medido_max = medido;
 	if(medido > medido_sessao) medido_sessao = medido;
+	sc->p5m_received_peak_mbps = medido_sessao;
 	if(rtt > rtt_max) rtt_max = rtt;
 	if(perda > perda_max) perda_max = perda;
 	alvo_ultimo = alvo;
@@ -63,7 +67,7 @@ static void p5m_bitrate_janela(ChiakiStreamConnection *sc, int32_t alvo, double 
 	relatos++;
 	if(agora - inicio_ms < 10000)
 		return;
-	CHIAKI_LOGI(sc->log, "P5M: bitrate 10s: asked %u kbps; console target %d..%d (last %d, session max %d); "
+	CHIAKI_LOGE(sc->log, "P5M: bitrate 10s: asked %u kbps; console target %d..%d (last %d, session max %d); "
 			"received %.1f Mbps avg, %.1f max (session max %.1f); %u reports, rtt max %.4f, loss max %lld",
 			(unsigned)sc->session->connect_info.video_profile.bitrate,
 			alvo_min, alvo_max, alvo_ultimo, alvo_sessao,
@@ -87,6 +91,7 @@ static void p5m_bitrate_janela(ChiakiStreamConnection *sc, int32_t alvo, double 
 #include <pb.h>
 
 #include "utils.h"
+#include "p5m_sonda.h"
 #include "pb_utils.h"
 
 
@@ -164,11 +169,11 @@ static void p5m_pad_info_fields(ChiakiStreamConnection *sc, const uint8_t *p, P5
 		sc->native_haptics = p[16];
 		sc->tilt_correction = p[5];
 		sc->gyro_deadband = p[6];
-		CHIAKI_LOGI(sc->log, "[pad-info] index byte %#x, vibration mode %u, native haptics %u, tilt correction %u, gyro deadband %u, light bar brightness %u",
+		CHIAKI_LOGW(sc->log, "[pad-info] index byte %#x, vibration mode %u, native haptics %u, tilt correction %u, gyro deadband %u, light bar brightness %u",
 			p[0], sc->vibration_mode, sc->native_haptics, sc->tilt_correction, sc->gyro_deadband, sc->led_brightness);
 	}
 	else if(f->brightness)
-		CHIAKI_LOGI(sc->log, "[pad-info] light bar brightness %u", sc->led_brightness);
+		CHIAKI_LOGW(sc->log, "[pad-info] light bar brightness %u", sc->led_brightness);
 	sc->pad_extras_valid = true;
 }
 
@@ -182,11 +187,14 @@ static void stream_connection_takion_data_idle(ChiakiStreamConnection *stream_co
 static void stream_connection_takion_data_expect_bang(ChiakiStreamConnection *stream_connection, uint8_t *buf, size_t buf_size);
 static void stream_connection_takion_data_expect_streaminfo(ChiakiStreamConnection *stream_connection, uint8_t *buf, size_t buf_size);
 static ChiakiErrorCode stream_connection_send_streaminfo_ack(ChiakiStreamConnection *stream_connection);
+static void p5m_debug_probes(ChiakiStreamConnection *sc);
+static void p5m_probe_ext_rtt(ChiakiStreamConnection *sc);
 static void stream_connection_takion_av(ChiakiStreamConnection *stream_connection, ChiakiTakionAVPacket *packet);
 static ChiakiErrorCode stream_connection_send_heartbeat(ChiakiStreamConnection *stream_connection);
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnection *stream_connection, ChiakiSession *session, double packet_loss_max)
 {
+	p5m_live_reset();
 	stream_connection->session = session;
 	stream_connection->log = session->log;
 	stream_connection->packet_loss_max = packet_loss_max;
@@ -198,10 +206,14 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnecti
 	stream_connection->gkcrypt_local = NULL;
 	stream_connection->streaminfo_early_buf = NULL;
 	stream_connection->streaminfo_early_buf_size = 0;
-	stream_connection->player_index = 0;
+	// P5M: valores que o console nunca manda, para o primeiro pacote sempre
+	// virar evento. Com zero, um console que manda zero nunca era ouvido, e a
+	// dev.199 passou a sessao inteira sem cor e sem jogador.
+	stream_connection->player_index = 0xff;
+	memset(stream_connection->led_state, 0xff, sizeof(stream_connection->led_state));
+	stream_connection->led_state[0] = 0x01;
 	stream_connection->pad_extras_valid = false;
-	stream_connection->led_brightness = 0;
-	memset(stream_connection->led_state, 0, sizeof(stream_connection->led_state));
+	stream_connection->led_brightness = 0xff;
 
 	stream_connection->haptic_intensity = Strong;
 	stream_connection->trigger_intensity = Strong;
@@ -231,6 +243,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnecti
 	stream_connection->state_failed = false;
 	stream_connection->should_stop = false;
 	stream_connection->remote_disconnected = false;
+	stream_connection->p5m_video_paused = false;
+	stream_connection->p5m_received_peak_mbps = 0.0;
 	stream_connection->remote_disconnect_reason = NULL;
 
 	return CHIAKI_ERR_SUCCESS;
@@ -270,6 +284,15 @@ static bool state_finished_cond_check(void *user)
 {
 	ChiakiStreamConnection *stream_connection = user;
 	return stream_connection->state_finished || stream_connection->should_stop || stream_connection->remote_disconnected;
+}
+
+// P5M: a espera do handshake do Takion acorda tambem com a falha dele. Com o
+// predicado comum, um DISCONNECT no meio do handshake esperava o prazo inteiro
+// e so entao desistia, sem dizer que a falha ja tinha vindo.
+static bool p5m_takion_connect_cond_check(void *user)
+{
+	ChiakiStreamConnection *stream_connection = user;
+	return state_finished_cond_check(user) || stream_connection->state_failed;
 }
 
 /*
@@ -421,6 +444,10 @@ static void p5m_takion_probe_run(ChiakiStreamConnection *stream_connection)
  */
 static bool p5m_takion_v20_wanted(void)
 {
+	// P5M (Quest): sem variavel de ambiente no headset, quem desliga e o
+	// interruptor do Diagnostico (SondasDeProtocolo, patch 0051).
+	if(p5m_sonda("p5m_takion_v12") > 0)
+		return false;
 	const char *env = getenv("P5M_TAKION_V20");
 	return !env || strcmp(env, "0") != 0;
 }
@@ -446,7 +473,7 @@ static void p5m_takion_v20_negotiate(ChiakiStreamConnection *stream_connection)
 			stream_connection->ecdh_p521_active = true;
 	}
 	if(chiaki_takion_set_version(&stream_connection->takion, 20) == CHIAKI_ERR_SUCCESS)
-		CHIAKI_LOGI(stream_connection->log, "[takion-v20] streaming with Takion version 20 (key exchange on secp521r1)");
+		CHIAKI_LOGW(stream_connection->log, "[takion-v20] streaming with Takion version 20 (key exchange on secp521r1)");
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnection *stream_connection, chiaki_socket_t *socket)
@@ -533,12 +560,20 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
 		goto close_takion;
 	}
 
-	err = chiaki_cond_timedwait_pred(&stream_connection->state_cond, &stream_connection->state_mutex, EXPECT_TIMEOUT_MS, state_finished_cond_check, stream_connection);
+	// P5M: tres tentativas de 1 s em cada passo do handshake (INIT e COOKIE)
+	// mais a folga; o prazo comum de 5 s nao cobria nem a segunda tentativa.
+	err = chiaki_cond_timedwait_pred(&stream_connection->state_cond, &stream_connection->state_mutex, 7500, p5m_takion_connect_cond_check, stream_connection);
 	assert(err == CHIAKI_ERR_SUCCESS || err == CHIAKI_ERR_TIMEOUT);
 	CHECK_STOP(close_takion);
+	if(err == CHIAKI_ERR_SUCCESS && !stream_connection->state_finished)
+	{
+		CHIAKI_LOGE(session->log, "StreamConnection Takion connect failed: the handshake with the console did not complete");
+		err = CHIAKI_ERR_UNKNOWN;
+		goto err_congestion_control;
+	}
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		CHIAKI_LOGE(session->log, "StreamConnection Takion connect failed");
+		CHIAKI_LOGE(session->log, "StreamConnection Takion connect failed: no answer from the console in 7.5 s");
 		goto err_congestion_control;
 	}
 
@@ -552,6 +587,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
 
 	if(chiaki_target_is_ps5(session->target) && p5m_takion_v20_wanted())
 		p5m_takion_v20_negotiate(stream_connection);
+	else if(chiaki_target_is_ps5(session->target))
+		CHIAKI_LOGW(session->log, "[takion-v20] turned off, streaming with Takion version 12");
 
 	CHIAKI_LOGI(session->log, "StreamConnection sending big");
 
@@ -579,6 +616,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
 		goto disconnect;
 	}
 	CHIAKI_LOGI(session->log, "StreamConnection successfully received bang");
+	p5m_senkusha_stream_up(); // P5M: the network test led to a stream: worth reusing
 	stream_connection->state = STATE_EXPECT_STREAMINFO;
 	stream_connection->state_finished = false;
 	stream_connection->state_failed = false;
@@ -640,6 +678,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
 			CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to send heartbeat");
 		else
 			CHIAKI_LOGV(stream_connection->log, "StreamConnection sent heartbeat");
+		if(stream_connection->video_receiver)
+			chiaki_video_receiver_idr_heartbeat(stream_connection->video_receiver);
+		p5m_probe_ext_rtt(stream_connection);
 	}
 
 	err = chiaki_mutex_lock(&stream_connection->feedback_sender_mutex);
@@ -652,6 +693,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
 
 disconnect:
 	CHIAKI_LOGI(session->log, "StreamConnection is disconnecting");
+	p5m_senkusha_stream_up(); // P5M: still good at the end of the stream (refreshes its age)
 	if(stream_connection->streaminfo_early_buf)
 	{
 		free(stream_connection->streaminfo_early_buf);
@@ -724,6 +766,21 @@ static void stream_connection_takion_cb(ChiakiTakionEvent *event, void *user)
 			{
 				stream_connection->state_finished = event->type == CHIAKI_TAKION_EVENT_TYPE_CONNECTED;
 				stream_connection->state_failed = event->type == CHIAKI_TAKION_EVENT_TYPE_DISCONNECT;
+				chiaki_cond_signal(&stream_connection->state_cond);
+			}
+			// P5M: o Takion morreu com a sessao no ar (silencio do console ou
+			// erro do socket). Antes isso era ignorado: video e audio paravam,
+			// o heartbeat seguia e nenhum QuitEvent saia. Vira desconexao com
+			// motivo, que o app mostra. Fora do IDLE (BANG, streaminfo) o prazo
+			// de cada passo ja encerra; quem parou de proposito nao entra aqui.
+			else if(event->type == CHIAKI_TAKION_EVENT_TYPE_DISCONNECT
+					&& stream_connection->state == STATE_IDLE
+					&& !stream_connection->should_stop
+					&& !stream_connection->remote_disconnected)
+			{
+				stream_connection->remote_disconnected = true;
+				free(stream_connection->remote_disconnect_reason);
+				stream_connection->remote_disconnect_reason = strdup("Connection to the console lost (nothing received for a while, or the console closed the session)");
 				chiaki_cond_signal(&stream_connection->state_cond);
 			}
 			chiaki_mutex_unlock(&stream_connection->state_mutex);
@@ -1097,6 +1154,7 @@ static void stream_connection_takion_data_idle(ChiakiStreamConnection *stream_co
 		stream_connection->measured_bitrate = chiaki_stream_stats_bitrate(&stream_connection->video_receiver->frame_processor.stream_stats, stream_connection->session->connect_info.video_profile.max_fps) / 1000000.0;
 		CHIAKI_LOGV(stream_connection->log, "StreamConnection measured bitrate: %.4f MBit/s", stream_connection->measured_bitrate);
 		p5m_bitrate_janela(stream_connection, q.target_bitrate, q.rtt, q.loss);
+		p5m_live_console_report(q.target_bitrate, q.rtt);
 		chiaki_stream_stats_reset(&stream_connection->video_receiver->frame_processor.stream_stats);
 		break;
 	}
@@ -1105,8 +1163,23 @@ static void stream_connection_takion_data_idle(ChiakiStreamConnection *stream_co
 			msg.corrupt_payload.start, msg.corrupt_payload.end);
 		break;
 	case tkproto_TakionMessage_PayloadType_STREAMINFOACK:
-		CHIAKI_LOGV(stream_connection->log, "StreamConnection received streaminfo ack");
+		if(msg.has_stream_info_ack_payload)
+			CHIAKI_LOGI(stream_connection->log, "P5M: streaminfo ack from the PS5: bandwidth %u (has %d), loss %f (has %d)",
+				msg.stream_info_ack_payload.bandwidth, msg.stream_info_ack_payload.has_bandwidth,
+				msg.stream_info_ack_payload.loss, msg.stream_info_ack_payload.has_loss);
+		else
+			CHIAKI_LOGV(stream_connection->log, "StreamConnection received streaminfo ack");
 		break;
+	case tkproto_TakionMessage_PayloadType_METRICSOVERLAY:
+	{
+		const tkproto_LimitedMetricsOverlayPayload *m = &msg.metrics_overlay_payload.limited_metrics_overlay_payload;
+		CHIAKI_LOGI(stream_connection->log, "P5M: metrics overlay from the PS5: avail %u kbps, used %u kbps, up %u kbps, rtt %u ms, "
+			"loss %.2f%%, up loss %.2f%%, gw rtt %u us, %ux%u, corrupt %u (limited %d)",
+			m->available_downstream_bandwidth_kbps, m->used_downstream_bandwidth_kbps, m->used_upstream_kbps,
+			m->latest_round_trip_time_ms, m->loss_pct, m->upstream_loss_pct, m->gateway_rtt_us,
+			m->width, m->height, m->corrupt_frame_count, msg.metrics_overlay_payload.has_limited_metrics_overlay_payload);
+		break;
+	}
 	default:
 		p5m_log_unhandled(stream_connection, (int)msg.type, buf, buf_size);
 		break;
@@ -1363,6 +1436,7 @@ static void stream_connection_takion_data_expect_streaminfo(ChiakiStreamConnecti
 	// TODO: do some checks?
 
 	stream_connection_send_streaminfo_ack(stream_connection);
+	p5m_debug_probes(stream_connection);
 	p5m_send_audio_channels(stream_connection);
 
 	ChiakiErrorCode err = stream_connection_send_controller_connection(stream_connection);
@@ -1396,7 +1470,9 @@ static bool chiaki_pb_encode_zero_encrypted_key(pb_ostream_t *stream, const pb_f
 	return pb_encode_string(stream, data, sizeof(data));
 }
 
-#define LAUNCH_SPEC_JSON_BUF_SIZE 2048
+// P5M: 2048 -> 3072. Com o audio multicanal e a escada de resolucoes
+// (sondas), o JSON passa de 2 KB.
+#define LAUNCH_SPEC_JSON_BUF_SIZE 3072
 
 static ChiakiErrorCode stream_connection_send_big(ChiakiStreamConnection *stream_connection)
 {
@@ -1412,7 +1488,10 @@ static ChiakiErrorCode stream_connection_send_big(ChiakiStreamConnection *stream
 	launch_spec.height = session->connect_info.video_profile.height;
 	launch_spec.max_fps = session->connect_info.video_profile.max_fps;
 	launch_spec.codec = session->connect_info.video_profile.codec;
-	launch_spec.bw_kbps_sent = session->connect_info.video_profile.bitrate;
+	// P5M: above 100 Mbps the launch spec stays at 100 and the streaminfo ack
+	// carries the real figure: that is the pairing measured on 19/12 (150, 200
+	// and 250 clean; 275 and 300 stop the PS5's encoder).
+	launch_spec.bw_kbps_sent = session->connect_info.video_profile.bitrate > 100000 ? 100000 : session->connect_info.video_profile.bitrate;
 
 	union
 	{
@@ -1428,6 +1507,15 @@ static ChiakiErrorCode stream_connection_send_big(ChiakiStreamConnection *stream
 	launch_spec_json_size += 1; // we also want the trailing 0
 
 	CHIAKI_LOGV(stream_connection->log, "LaunchSpec: %s", launch_spec_buf.json);
+	{
+		// P5M: o que foi pedido ao console vai ao diario, para uma sonda de
+		// launchSpec ser conferida pela linha e nao pela suposicao. Corta antes
+		// do handshakeKey, que e segredo da sessao; o resto e constante ou vem
+		// do perfil.
+		const char *chave = strstr(launch_spec_buf.json, "\"handshakeKey\"");
+		int visivel = chave ? (int)(chave - launch_spec_buf.json) : launch_spec_json_size - 1;
+		CHIAKI_LOGE(stream_connection->log, "P5M: launchSpec sent: %.*s", visivel, launch_spec_buf.json);
+	}
 	if(getenv("P5M_AUDIO_CHANNELS"))
 		CHIAKI_LOGI(stream_connection->log, "[audio-channels] launch spec %d bytes, audioSettings %s", launch_spec_json_size,
 			strstr(launch_spec_buf.json, "\"audioSettings\"") ? "included" : "missing");
@@ -1589,13 +1677,119 @@ static ChiakiErrorCode stream_connection_enable_microphone(ChiakiStreamConnectio
 	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 1, buf, buf_size, NULL);
 }
 
+// P5M probes (RE round 11): DebugOption from the official descriptor.
+// P5M_PROBE_OVERLAY=1 asks for the metrics overlay (and sends an empty
+// METRICSOVERLAY); P5M_PROBE_BITRATE=f sends a BITRATE debug option with
+// bitrateChange f. What the PS5 does with them is the question.
+static void p5m_send_msg(ChiakiStreamConnection *sc, tkproto_TakionMessage *msg, const char *what)
+{
+	uint8_t buf[64];
+	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
+	if(!pb_encode(&stream, tkproto_TakionMessage_fields, msg))
+	{
+		CHIAKI_LOGE(sc->log, "P5M: %s encoding failed", what);
+		return;
+	}
+	ChiakiErrorCode err = chiaki_takion_send_message_data(&sc->takion, 1, 1, buf, stream.bytes_written, NULL);
+	CHIAKI_LOGI(sc->log, "P5M: probe %s sent (%zu bytes, %s)", what, stream.bytes_written, chiaki_error_string(err));
+}
+
+static void p5m_debug_probes(ChiakiStreamConnection *sc)
+{
+	const char *ov = getenv("P5M_PROBE_OVERLAY");
+	if(ov && atoi(ov) > 0)
+	{
+		tkproto_TakionMessage msg;
+		memset(&msg, 0, sizeof(msg));
+		msg.type = tkproto_TakionMessage_PayloadType_DEBUG;
+		msg.has_debug_payload = true;
+		msg.debug_payload.type = tkproto_DebugOption_Type_OVERLAY;
+		msg.debug_payload.has_overlay = true;
+		msg.debug_payload.overlay.has_enable = true;
+		msg.debug_payload.overlay.enable = true;
+		p5m_send_msg(sc, &msg, "debug overlay");
+		memset(&msg, 0, sizeof(msg));
+		msg.type = tkproto_TakionMessage_PayloadType_METRICSOVERLAY;
+		msg.has_metrics_overlay_payload = true;
+		p5m_send_msg(sc, &msg, "metrics overlay");
+	}
+	const char *br = getenv("P5M_PROBE_BITRATE");
+	if(br && *br)
+	{
+		tkproto_TakionMessage msg;
+		memset(&msg, 0, sizeof(msg));
+		msg.type = tkproto_TakionMessage_PayloadType_DEBUG;
+		msg.has_debug_payload = true;
+		msg.debug_payload.type = tkproto_DebugOption_Type_BITRATE;
+		msg.debug_payload.has_bitrate = true;
+		msg.debug_payload.bitrate.has_bitrate_change = true;
+		msg.debug_payload.bitrate.bitrate_change = (float)atof(br);
+		p5m_send_msg(sc, &msg, "debug bitrate");
+	}
+}
+
+// P5M probe: P5M_PROBE_EXT_RTT=1 sends an ExtMessage RTT ping each heartbeat.
+static void p5m_probe_ext_rtt(ChiakiStreamConnection *sc)
+{
+	static int on = -1;
+	static uint32_t entry = 0;
+	if(on < 0)
+	{
+		const char *e = getenv("P5M_PROBE_EXT_RTT");
+		on = e && atoi(e) > 0;
+	}
+	if(!on)
+		return;
+	tkproto_ExtMessage m = tkproto_ExtMessage_init_zero;
+	m.has_type = true;
+	m.type = tkproto_ExtMessage_PayloadType_RTT;
+	m.has_rtt_payload = true;
+	m.rtt_payload.has_ping = true;
+	m.rtt_payload.ping = true;
+	m.rtt_payload.has_entry_index = true;
+	m.rtt_payload.entry_index = entry++;
+	m.rtt_payload.has_orig_send_timestamp_us = true;
+	m.rtt_payload.orig_send_timestamp_us = (int64_t)chiaki_time_now_monotonic_us();
+	uint8_t buf[64];
+	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
+	if(!pb_encode(&stream, tkproto_ExtMessage_fields, &m))
+		return;
+	ChiakiErrorCode err = chiaki_takion_p5m_send_ext_message(&sc->takion, buf, stream.bytes_written);
+	if(entry <= 3 || entry % 10 == 0)
+		CHIAKI_LOGI(sc->log, "P5M: probe ext RTT #%u sent (%zu bytes, %s)", entry - 1, stream.bytes_written, chiaki_error_string(err));
+}
+
 static ChiakiErrorCode stream_connection_send_streaminfo_ack(ChiakiStreamConnection *stream_connection)
 {
 	tkproto_TakionMessage msg;
 	memset(&msg, 0, sizeof(msg));
 	msg.type = tkproto_TakionMessage_PayloadType_STREAMINFOACK;
+	// P5M (RE round 11): the ack carries {bandwidth kbps, loss}; the official
+	// client puts its senkusha measurement there. The PS5 takes the bandwidth
+	// as the encoder's starting target and paces its sending by it. Left
+	// empty (as chiaki did), the target settles near 97% of the launch spec.
+	// We send the session's bitrate, so the PS5 aims at exactly what was asked,
+	// and a lowered bitrate (the per-network learning) also spreads the bursts.
+	// P5M_SIA_BW=kbps overrides it, 0 leaves the ack empty; P5M_SIA_LOSS=f adds loss.
+	uint32_t sia_kbps = stream_connection->session->connect_info.video_profile.bitrate;
+	const char *sia_bw = getenv("P5M_SIA_BW");
+	if(sia_bw && *sia_bw)
+		sia_kbps = (uint32_t)atoi(sia_bw);
+	if(sia_kbps > 0)
+	{
+		msg.has_stream_info_ack_payload = true;
+		msg.stream_info_ack_payload.has_bandwidth = true;
+		msg.stream_info_ack_payload.bandwidth = sia_kbps;
+		const char *sia_loss = getenv("P5M_SIA_LOSS");
+		if(sia_loss && *sia_loss)
+		{
+			msg.stream_info_ack_payload.has_loss = true;
+			msg.stream_info_ack_payload.loss = atof(sia_loss);
+		}
+		CHIAKI_LOGI(stream_connection->log, "P5M: streaminfo ack with bandwidth %u kbps", sia_kbps);
+	}
 
-	uint8_t buf[3];
+	uint8_t buf[32];
 	size_t buf_size;
 
 	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
@@ -1713,6 +1907,52 @@ CHIAKI_EXPORT ChiakiErrorCode stream_connection_send_corrupt_frame(ChiakiStreamC
 
 	CHIAKI_LOGW(stream_connection->log, "StreamConnection reporting corrupt frame(s) from %u to %u", (unsigned int)start, (unsigned int)end);
 	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 2, buf, stream.bytes_written, NULL);
+}
+
+CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_set_video_paused(ChiakiStreamConnection *sc, bool paused)
+{
+	ChiakiErrorCode err = chiaki_mutex_lock(&sc->feedback_sender_mutex);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
+	// Only while streaming: the feedback sender lives exactly that long.
+	if(!sc->feedback_sender_active)
+	{
+		chiaki_mutex_unlock(&sc->feedback_sender_mutex);
+		return CHIAKI_ERR_UNINITIALIZED;
+	}
+	if(sc->p5m_video_paused == paused)
+	{
+		chiaki_mutex_unlock(&sc->feedback_sender_mutex);
+		return CHIAKI_ERR_SUCCESS;
+	}
+	tkproto_TakionMessage msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.type = tkproto_TakionMessage_PayloadType_PAUSEMODE;
+	msg.has_pause_state = true;
+	msg.pause_state.pause_mode_state = tkproto_PauseModePayload_PauseModeState_VIDEO;
+	msg.pause_state.enabled = paused;
+	uint8_t buf[0x20];
+	pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
+	if(!pb_encode(&stream, tkproto_TakionMessage_fields, &msg))
+	{
+		chiaki_mutex_unlock(&sc->feedback_sender_mutex);
+		CHIAKI_LOGE(sc->log, "StreamConnection pause protobuf encoding failed");
+		return CHIAKI_ERR_UNKNOWN;
+	}
+	// Resuming: from here on pictures wait for a key frame. The P-frames that
+	// come first reference pictures from before the pause (VideoToolbox -12909
+	// in the 14/10 probe).
+	if(!paused && sc->video_receiver)
+		chiaki_video_receiver_set_waiting_for_idr(sc->video_receiver, true);
+	err = chiaki_takion_send_message_data(&sc->takion, 1, 1, buf, stream.bytes_written, NULL);
+	if(err == CHIAKI_ERR_SUCCESS)
+		sc->p5m_video_paused = paused;
+	chiaki_mutex_unlock(&sc->feedback_sender_mutex);
+	CHIAKI_LOGI(sc->log, "P5M: video %s (stream window %s): %s", paused ? "paused" : "resumed",
+		paused ? "hidden" : "visible again", chiaki_error_string(err));
+	if(!paused && err == CHIAKI_ERR_SUCCESS)
+		stream_connection_send_idr_request(sc);
+	return err;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode stream_connection_send_idr_request(ChiakiStreamConnection *stream_connection)

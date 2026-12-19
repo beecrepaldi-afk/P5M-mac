@@ -350,6 +350,9 @@ typedef struct session_t
     char client_local_ip[INET6_ADDRSTRLEN];
 
     CURLSH* curl_share;
+    // P5M: one lock per kind of shared data, so libcurl can hold two kinds at
+    // once without deadlocking. The websocket thread uses the share too.
+    ChiakiMutex curl_share_mutex[CURL_LOCK_DATA_LAST];
 
     char* ws_fqdn;
     char* ws_fqdn_override;
@@ -453,6 +456,7 @@ static ChiakiErrorCode short_message_serialize(
     Session *session, SessionMessage *message, char **out, size_t *out_len);
 static ChiakiErrorCode session_message_free(SessionMessage *message);
 static ChiakiErrorCode deleteSession(Session *session);
+static bool notificacao_de_outra_sessao(Session *session, Notification *notif);
 static void print_session_request(ChiakiLog *log, ConnectionRequest *req);
 static void print_candidate(ChiakiLog *log, Candidate *candidate);
 static ChiakiErrorCode receive_request_send_response_ps(Session *session, chiaki_socket_t *sock,
@@ -750,6 +754,100 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_generate_client_device_uid(
     return CHIAKI_ERR_SUCCESS;
 }
 
+// P5M: the share handle used to be created and never configured, so it shared
+// nothing: every call to PSN (websocket address, create, check, start, each
+// session message) paid DNS, TCP and TLS again, a few hundred ms each from far
+// away. Now DNS, TLS sessions and open connections are kept between calls.
+static void p5m_curl_share_lock(CURL *handle, curl_lock_data data, curl_lock_access access, void *user)
+{
+    (void)handle; (void)access;
+    Session *session = user;
+    if(data >= 0 && data < CURL_LOCK_DATA_LAST)
+        chiaki_mutex_lock(&session->curl_share_mutex[data]);
+}
+
+static void p5m_curl_share_unlock(CURL *handle, curl_lock_data data, void *user)
+{
+    (void)handle;
+    Session *session = user;
+    if(data >= 0 && data < CURL_LOCK_DATA_LAST)
+        chiaki_mutex_unlock(&session->curl_share_mutex[data]);
+}
+
+// P5M: how long each PSN call took and whether it reused a connection, so the
+// gain above (and the slow days) show up measured in the log.
+static void p5m_log_http_time(Session *session, const char *name, CURL *curl)
+{
+    curl_off_t total = 0, connect = 0, tls = 0;
+    long new_connections = -1;
+    curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME_T, &total);
+    curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME_T, &connect);
+    curl_easy_getinfo(curl, CURLINFO_APPCONNECT_TIME_T, &tls);
+    curl_easy_getinfo(curl, CURLINFO_NUM_CONNECTS, &new_connections);
+    CHIAKI_LOGI(session->log, "PSN timing: %s took %lld ms (%s, connect %lld ms, TLS done at %lld ms)",
+        name, (long long)(total / 1000),
+        new_connections == 0 ? "reused connection" : "new connection",
+        (long long)(connect / 1000), (long long)(tls / 1000));
+}
+
+// P5M: a session that the previous connection could not confirm as deleted.
+// PSN then answered the next create with "Timed out"; it is deleted first now.
+// Only touched at the start of session_create and at the end of fini, which
+// never run at the same time.
+static char p5m_leftover_session_id[37];
+
+// P5M: the same id, on disk. A killed app (an update installed mid-game, a
+// crash) never reaches fini, and the memory copy dies with it; the next
+// connection then found the console still tied to the old session and got
+// "Host is down". So the id is written as soon as the session exists, and the
+// file goes away only when fini sees PSN confirm the deletion. The folder
+// comes from P5M_FILES_DIR, which the app sets at start; without it, memory only.
+static bool p5m_leftover_path(char *out, size_t len)
+{
+    const char *dir = getenv("P5M_FILES_DIR");
+    if(!dir || !dir[0])
+        return false;
+    return snprintf(out, len, "%s/p5m-psn-session.txt", dir) < (int)len;
+}
+
+static void p5m_leftover_save(const char *session_id)
+{
+    char path[512];
+    if(!p5m_leftover_path(path, sizeof(path)))
+        return;
+    FILE *f = fopen(path, "w");
+    if(!f)
+        return;
+    fwrite(session_id, 1, 36, f);
+    fclose(f);
+}
+
+static void p5m_leftover_forget(void)
+{
+    p5m_leftover_session_id[0] = '\0';
+    char path[512];
+    if(p5m_leftover_path(path, sizeof(path)))
+        remove(path);
+}
+
+static void p5m_leftover_load(void)
+{
+    if(p5m_leftover_session_id[0] != '\0')
+        return;
+    char path[512];
+    if(!p5m_leftover_path(path, sizeof(path)))
+        return;
+    FILE *f = fopen(path, "r");
+    if(!f)
+        return;
+    char id[37] = {0};
+    if(fread(id, 1, 36, f) == 36 && strlen(id) == 36)
+        memcpy(p5m_leftover_session_id, id, 37);
+    fclose(f);
+}
+
+static ChiakiErrorCode deleteSessionId(Session *session, const char *session_id, long timeout_sec);
+
 CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     const char* psn_oauth2_token, ChiakiLog *log)
 {
@@ -817,6 +915,17 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
 
     session->curl_share = curl_share_init();
     assert(session->curl_share != NULL);
+    for(int i = 0; i < CURL_LOCK_DATA_LAST; i++)
+    {
+        err = chiaki_mutex_init(&session->curl_share_mutex[i], false);
+        assert(err == CHIAKI_ERR_SUCCESS);
+    }
+    curl_share_setopt(session->curl_share, CURLSHOPT_USERDATA, session);
+    curl_share_setopt(session->curl_share, CURLSHOPT_LOCKFUNC, p5m_curl_share_lock);
+    curl_share_setopt(session->curl_share, CURLSHOPT_UNLOCKFUNC, p5m_curl_share_unlock);
+    curl_share_setopt(session->curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    curl_share_setopt(session->curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+    curl_share_setopt(session->curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
 
     chiaki_mutex_lock(&session->stop_mutex);
     session->main_should_stop = false;
@@ -1035,9 +1144,25 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
         CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Push notification websocket failed to open");
         return CHIAKI_ERR_NETWORK;
     }
+    p5m_leftover_load();
+    if(p5m_leftover_session_id[0] != '\0')
+    {
+        // Best effort and short: PSN may already have dropped it (404).
+        CHIAKI_LOGI(session->log, "chiaki_holepunch_session_create: deleting the session the previous connection left behind");
+        deleteSessionId(session, p5m_leftover_session_id, 3L);
+        p5m_leftover_forget();
+    }
+
+    // P5M: one more try when the creation notifications do not come. The first
+    // wait is shorter: they normally arrive in a second or two, and a create
+    // that collided with a stale session does not recover by waiting 30 s.
+    int p5m_create_attempt = 1;
+p5m_try_create:
     err = http_create_session(session);
     if (err != CHIAKI_ERR_SUCCESS)
         return err;
+    // On disk from now on: if the app dies before fini, the next run clears it.
+    p5m_leftover_save(session->session_id);
     CHIAKI_LOGV(session->log, "chiaki_holepunch_session_create: Sent holepunch session creation request");
     chiaki_mutex_lock(&session->stop_mutex);
     if(session->main_should_stop)
@@ -1059,7 +1184,19 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
                     | NOTIFICATION_TYPE_MEMBER_CREATED;
     while (!finished)
     {
-        err = wait_for_notification(session, &notif, notif_query, SESSION_CREATION_TIMEOUT_SEC * 1000);
+        err = wait_for_notification(session, &notif, notif_query,
+            (p5m_create_attempt == 1 ? 10 : SESSION_CREATION_TIMEOUT_SEC) * 1000);
+        if (err == CHIAKI_ERR_TIMEOUT && p5m_create_attempt == 1)
+        {
+            CHIAKI_LOGW(session->log, "chiaki_holepunch_session_create: no creation notifications in 10 s; deleting this session and creating it again");
+            deleteSessionId(session, session->session_id, 3L);
+            memset(&session->session_id, 0, sizeof(session->session_id));
+            chiaki_mutex_lock(&session->state_mutex);
+            session->state &= ~(SESSION_STATE_CREATED | SESSION_STATE_CLIENT_JOINED);
+            chiaki_mutex_unlock(&session->state_mutex);
+            p5m_create_attempt = 2;
+            goto p5m_try_create;
+        }
         if (err == CHIAKI_ERR_TIMEOUT)
         {
             CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Timed out waiting for holepunch session creation notifications.");
@@ -1075,6 +1212,14 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
             CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Failed to wait for holepunch session creation notifications.");
             return err;
         }
+        if (notificacao_de_outra_sessao(session, notif))
+        {
+            // P5M: a late notice about another session of the account (the
+            // previous connection, or our first try) does not create ours.
+            CHIAKI_LOGI(session->log, "chiaki_holepunch_session_create: ignoring a notification about another session");
+            clear_notification(session, notif);
+            continue;
+        }
         chiaki_mutex_lock(&session->state_mutex);
         if (notif->type == NOTIFICATION_TYPE_SESSION_CREATED)
         {
@@ -1088,21 +1233,22 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: JSON does not contain member with online Id of user");
                 CHIAKI_LOGV(session->log, "PSN payload omitted for privacy");
                 err = CHIAKI_ERR_UNKNOWN;
-                break;
+                goto falha_com_estado;
             }
             const char *online_id = json_object_get_string(online_id_json);
-            if (!online_id_json)
+            if (!online_id)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: could not extra PSN online id string.");
                 err = CHIAKI_ERR_UNKNOWN;
-                return err;
+                goto falha_com_estado;
             }
+            free(session->online_id);
             session->online_id = malloc((strlen(online_id) + 1) * sizeof(char));
             if(!session->online_id)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: could not allocate space for PSN online id string.");
                 err = CHIAKI_ERR_MEMORY;
-                return err;
+                goto falha_com_estado;
             }
             strcpy(session->online_id, online_id);
         }
@@ -1115,7 +1261,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
         {
             CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Got unexpected notification of type %d", notif->type);
             err = CHIAKI_ERR_UNKNOWN;
-            return err;
+            goto falha_com_estado;
         }
         chiaki_mutex_lock(&session->stop_mutex);
         if(session->main_should_stop)
@@ -1124,7 +1270,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
             chiaki_mutex_unlock(&session->stop_mutex);
             CHIAKI_LOGI(session->log, "chiaki_holepunch_session_create: canceled");
             err = CHIAKI_ERR_CANCELED;
-            return err;
+            goto falha_com_estado;
         }
         chiaki_mutex_unlock(&session->stop_mutex);
         http_check_session(session, true);
@@ -1134,6 +1280,15 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
         chiaki_mutex_unlock(&session->state_mutex);
         clear_notification(session, notif);
     }
+    return err;
+
+    // P5M: os erros e o cancelamento dentro do laco saiam com o state_mutex
+    // preso -- e ele nao e recursivo. O chiaki_holepunch_session_fini o pede
+    // na primeira linha, entao cancelar a conexao nessa janela travava o
+    // encerramento para sempre, sem apagar a sessao na PSN.
+falha_com_estado:
+    chiaki_mutex_unlock(&session->state_mutex);
+    clear_notification(session, notif);
     return err;
 }
 
@@ -1241,7 +1396,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
             }
 
             uint8_t duid_bytes[32];
-            ChiakiErrorCode err = hex_to_bytes(member_duid, duid_bytes, sizeof(duid_bytes));
+            // P5M: sem redeclarar -- a variavel de dentro escondia a de fora, e
+            // esta falha voltava como sucesso.
+            err = hex_to_bytes(member_duid, duid_bytes, sizeof(duid_bytes));
             if(err != CHIAKI_ERR_SUCCESS)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: Could not convert member duid to bytes");
@@ -1298,6 +1455,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
             session->main_should_stop = false;
             chiaki_mutex_unlock(&session->stop_mutex);
             CHIAKI_LOGI(session->log, "chiaki_holepunch_session_start: canceled");
+            chiaki_mutex_unlock(&session->state_mutex);
             err = CHIAKI_ERR_CANCELED;
             return err;
         }
@@ -1308,7 +1466,14 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
         log_session_state(session);
         chiaki_mutex_unlock(&session->state_mutex);
     }
-    chiaki_mutex_unlock(&session->state_mutex);
+    // P5M: so os `break` saem do laco com o mutex preso (e com a notificacao
+    // na fila). Saindo por `finished`, ele ja foi solto no fim da volta, e o
+    // segundo unlock abria a exclusao enquanto a thread do websocket o usava.
+    if(!finished)
+    {
+        chiaki_mutex_unlock(&session->state_mutex);
+        clear_notification(session, notif);
+    }
     return err;
 }
 
@@ -1367,6 +1532,7 @@ static ChiakiErrorCode http_ps4_session_wakeup(Session *session)
 
     ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "http_ps4_session_wakeup", curl);
     curl_slist_free_all(headers);
     CHIAKI_LOGV(session->log, "PSN payload omitted for privacy");
     if (res != CURLE_OK)
@@ -1423,6 +1589,12 @@ static ChiakiErrorCode http_ps4_session_wakeup(Session *session)
 
     char host_url_starter[128];
     char host_url[128];
+    if (strlen(user_profile_url) >= sizeof(host_url))
+    {
+        CHIAKI_LOGE(session->log, "http_ps4_session_wakeup: user profile url too long (%zu bytes), rejecting", strlen(user_profile_url));
+        err = CHIAKI_ERR_UNKNOWN;
+        goto cleanup_json;
+    }
     memcpy(host_url, user_profile_url, strlen(user_profile_url) + 1);
     // Get just the base url
     remove_substring(host_url, "https://");
@@ -1517,6 +1689,7 @@ static ChiakiErrorCode http_ps4_session_wakeup(Session *session)
     CHIAKI_LOGV(session->log, "PSN payload omitted for privacy");
 
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "http_ps4_session_wakeup", curl);
     curl_slist_free_all(headers);
     CHIAKI_LOGV(session->log, "PSN payload omitted for privacy");
     if (res != CURLE_OK)
@@ -1846,11 +2019,35 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
     chiaki_mutex_lock(&session->state_mutex);
     bool ws_open = session->ws_open;
     chiaki_mutex_unlock(&session->state_mutex);
-    if(ws_open && session->ws_thread_created)
+    // P5M: quem decide se ha o que apagar e a sessao ter sido criada, nao o
+    // websocket estar aberto. Cancelar a conexao fecha o websocket (e ele cai
+    // sozinho num PONG perdido), e ai nenhum DELETE saia: a sessao ficava
+    // viva na PSN, e a conexao seguinte esbarrava nela ("session_create:
+    // Timed out"). O DELETE e HTTP e nao precisa do websocket; so a
+    // confirmacao vem por ele. E sem sessao criada nao ha o que apagar: antes
+    // saia um DELETE para um endereco sem id, seguido de 3 s de espera por
+    // uma notificacao que nunca viria.
+    const bool sessao_criada = session->session_id[0] != '\0';
+    bool p5m_delete_sent = false;
+    if(sessao_criada)
     {
         ChiakiErrorCode err = deleteSession(session);
         if(err != CHIAKI_ERR_SUCCESS)
             CHIAKI_LOGE(session->log, "Couldn't remove our holepunch session gracefully from PlayStation servers.");
+        else
+        {
+            p5m_delete_sent = true;
+            CHIAKI_LOGI(session->log, "chiaki_holepunch_session_fini: asked PSN to delete our session");
+        }
+    }
+    if(sessao_criada && ws_open && session->ws_thread_created)
+    {
+        ChiakiErrorCode err;
+        // Um cancelamento anterior deixa este aviso armado, e a espera abaixo
+        // voltaria na hora como "cancelada" sem esperar nada.
+        chiaki_mutex_lock(&session->stop_mutex);
+        session->main_should_stop = false;
+        chiaki_mutex_unlock(&session->stop_mutex);
         bool finished = false;
         Notification *notif = NULL;
         int notif_query = NOTIFICATION_TYPE_MEMBER_DELETED | NOTIFICATION_TYPE_SESSION_DELETED;
@@ -1868,6 +2065,14 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
                 break;
             }
 
+            if (notificacao_de_outra_sessao(session, notif))
+            {
+                // A PSN avisa todas as sessoes da conta pelo mesmo canal; a
+                // de uma conexao anterior nao confirma a nossa.
+                CHIAKI_LOGI(session->log, "chiaki_holepunch_session_fini: ignoring the deletion of another session");
+                clear_notification(session, notif);
+                continue;
+            }
             if (notif->type == NOTIFICATION_TYPE_MEMBER_DELETED || notif->type == NOTIFICATION_TYPE_SESSION_DELETED)
             {
                 chiaki_mutex_lock(&session->state_mutex);
@@ -1884,6 +2089,26 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
                 break;
             }
             clear_notification(session, notif);
+        }
+    }
+    else if(ws_open && !sessao_criada)
+        CHIAKI_LOGI(session->log, "chiaki_holepunch_session_fini: no session was created on PSN, nothing to delete");
+    if(sessao_criada)
+    {
+        chiaki_mutex_lock(&session->state_mutex);
+        const bool confirmed = (session->state & SESSION_STATE_DELETED) != 0;
+        chiaki_mutex_unlock(&session->state_mutex);
+        if(confirmed)
+            p5m_leftover_forget();
+        else
+        {
+            // Not confirmed (or the DELETE itself failed): the next connection
+            // deletes it again before creating its own.
+            memcpy(p5m_leftover_session_id, session->session_id, 36);
+            p5m_leftover_session_id[36] = '\0';
+            p5m_leftover_save(session->session_id);
+            CHIAKI_LOGI(session->log, "chiaki_holepunch_session_fini: deletion %s; the next connection clears it first",
+                p5m_delete_sent ? "not confirmed" : "failed");
         }
     }
     stop_websocket_thread(session);
@@ -1926,6 +2151,8 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
         free(session->online_id);
     if (session->curl_share)
         curl_share_cleanup(session->curl_share);
+    for(int i = 0; i < CURL_LOCK_DATA_LAST; i++)
+        chiaki_mutex_fini(&session->curl_share_mutex[i]);
     if (session->ws_fqdn)
         free(session->ws_fqdn);
     if (session->ws_fqdn_override)
@@ -2044,6 +2271,7 @@ static ChiakiErrorCode get_websocket_fqdn(Session *session, char **fqdn)
         CHIAKI_LOGW(session->log, "get_websocket_fqdn: CURL setopt CURLOPT_WRITEDATA failed with CURL error %s", curl_easy_strerror(res));
 
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "get_websocket_fqdn", curl);
     curl_slist_free_all(headers);
     ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
     if (res != CURLE_OK)
@@ -2589,14 +2817,22 @@ ws_after_recovery:
                     deleted_id = json_object_get_string(sid_json);
                 }
 
-                if(deleted_id && session->session_id[0]
-                    && strcmp(deleted_id, session->session_id) != 0)
+                // P5M: sem sessao nossa ainda (o id so chega na resposta do
+                // create), nenhuma delecao pode ser dela. Antes, a de uma
+                // conexao anterior -- que o encerramento dela ainda estava
+                // apagando -- chegava nesse intervalo, derrubava este
+                // websocket e o session_create esperava 30 s por nada.
+                if(!session->session_id[0]
+                    || (deleted_id && strcmp(deleted_id, session->session_id) != 0))
                 {
                     CHIAKI_LOGI(session->log, "websocket_thread_func: ignoring deletion of unrelated session %s (ours is %s)",
-                        deleted_id, session->session_id);
+                        deleted_id ? deleted_id : "?", session->session_id[0] ? session->session_id : "not created yet");
+                    json_object_put(notif->json);
+                    free(notif->json_buf);
+                    free(notif);
+                    continue;
                 }
-                else
-                    session_deleted = true;
+                session_deleted = true;
             }
             // Publishing transfers ownership to consumers, which may free notif immediately.
             ChiakiErrorCode mutex_err = chiaki_mutex_lock(&session->notif_mutex);
@@ -3262,6 +3498,7 @@ static ChiakiErrorCode http_create_session(Session *session)
 
     ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "http_create_session", curl);
     curl_slist_free_all(headers);
     if (res != CURLE_OK)
     {
@@ -3384,6 +3621,7 @@ static ChiakiErrorCode http_check_session(Session *session, bool viewurl)
 
     ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "http_check_session", curl);
     curl_slist_free_all(headers);
     if (res != CURLE_OK)
     {
@@ -3509,6 +3747,7 @@ static ChiakiErrorCode http_start_session(Session *session)
     CHIAKI_LOGV(session->log, "PSN payload omitted for privacy");
 
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "http_start_session", curl);
     curl_slist_free_all(headers);
     CHIAKI_LOGV(session->log, "PSN payload omitted for privacy");
     if (res != CURLE_OK)
@@ -3627,6 +3866,7 @@ static ChiakiErrorCode http_send_session_message(Session *session, SessionMessag
         CHIAKI_LOGW(session->log, "http_send_session_message: CURL setopt CURLOPT_WRITEDATA failed with CURL error %s", curl_easy_strerror(res));
 
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "http_send_session_message", curl);
     curl_slist_free_all(headers);
     if (res != CURLE_OK)
     {
@@ -3659,6 +3899,11 @@ cleanup:
 */
 static ChiakiErrorCode deleteSession(Session *session)
 {
+    return deleteSessionId(session, session->session_id, 10L);
+}
+
+static ChiakiErrorCode deleteSessionId(Session *session, const char *session_id, long timeout_sec)
+{
     ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
 
     HttpResponseData response_data = {
@@ -3667,7 +3912,7 @@ static ChiakiErrorCode deleteSession(Session *session)
     };
 
     char url[128] = {0};
-    snprintf(url, sizeof(url), delete_messsage_url_fmt, session->session_id);
+    snprintf(url, sizeof(url), delete_messsage_url_fmt, session_id);
 
     CURL *curl = curl_easy_init();
     if(!curl)
@@ -3690,7 +3935,7 @@ static ChiakiErrorCode deleteSession(Session *session)
     res = curl_easy_setopt(curl, CURLOPT_URL, url);
     if(res != CURLE_OK)
         CHIAKI_LOGW(session->log, "delete_session: CURL setopt CURLOPT_URL failed with CURL error %s", curl_easy_strerror(res));
-    res = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+    res = curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec);
     if(res != CURLE_OK)
         CHIAKI_LOGW(session->log, "delete_session: CURL setopt CURLOPT_TIMEOUT failed with CURL error %s", curl_easy_strerror(res));
     res = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -3707,6 +3952,7 @@ static ChiakiErrorCode deleteSession(Session *session)
         CHIAKI_LOGW(session->log, "delete_session: CURL setopt CURLOPT_WRITEDATA failed with CURL error %s", curl_easy_strerror(res));
 
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "deleteSessionId", curl);
     curl_slist_free_all(headers);
     if (res != CURLE_OK)
     {
@@ -3714,10 +3960,10 @@ static ChiakiErrorCode deleteSession(Session *session)
         {
             long http_code = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-            CHIAKI_LOGE(session->log, "http_send_session_message: Sending holepunch session message failed with HTTP code %ld.", http_code);
+            CHIAKI_LOGE(session->log, "delete_session: Deleting the holepunch session failed with HTTP code %ld.", http_code);
             err = CHIAKI_ERR_HTTP_NONOK;
         } else {
-            CHIAKI_LOGE(session->log, "http_send_session_message: Sending holepunch session message failed with CURL error %s.", curl_easy_strerror(res));
+            CHIAKI_LOGE(session->log, "delete_session: Deleting the holepunch session failed with CURL error %s.", curl_easy_strerror(res));
             err = CHIAKI_ERR_NETWORK;
         }
         goto cleanup;
@@ -3727,6 +3973,20 @@ cleanup:
     curl_easy_cleanup(curl);
     free(response_data.data);
     return err;
+}
+
+// P5M: a notificacao traz o id de uma sessao que nao e a nossa? Sem id no
+// corpo, fica valendo como nossa, que e o que o codigo original assumia.
+static bool notificacao_de_outra_sessao(Session *session, Notification *notif)
+{
+    json_object *body_json = NULL, *data_json = NULL, *sid_json = NULL;
+    if(!notif->json
+        || !json_object_object_get_ex(notif->json, "body", &body_json)
+        || !json_object_object_get_ex(body_json, "data", &data_json)
+        || !json_object_object_get_ex(data_json, "sessionId", &sid_json)
+        || !json_object_is_type(sid_json, json_type_string))
+        return false;
+    return strcmp(json_object_get_string(sid_json), session->session_id) != 0;
 }
 
 /**
@@ -6053,6 +6313,7 @@ static ChiakiErrorCode get_stun_servers(Session *session)
         CHIAKI_LOGW(session->log, "get_stun_servers: CURL setopt CURLOPT_WRITEDATA failed with CURL error %s", curl_easy_strerror(res));
 
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "get_stun_servers", curl);
     if (res != CURLE_OK)
     {
         if (res == CURLE_HTTP_RETURNED_ERROR)
@@ -6073,6 +6334,12 @@ static ChiakiErrorCode get_stun_servers(Session *session)
     char *ptr = strtok(response_data.data, "\n");
     while(ptr != NULL && session->num_stun_servers <= 9)
     {
+        if (strlen(ptr) >= sizeof(server_strings[0]))
+        {
+            CHIAKI_LOGW(session->log, "get_stun_servers: STUN host line too long (%zu bytes), skipping", strlen(ptr));
+            ptr = strtok(NULL, "\n");
+            continue;
+        }
         strcpy(server_strings[session->num_stun_servers], ptr);
         session->num_stun_servers++;
 		ptr = strtok(NULL, "\n");
@@ -6136,6 +6403,7 @@ static ChiakiErrorCode get_stun_servers(Session *session)
         CHIAKI_LOGW(session->log, "get_stun_servers: CURL setopt CURLOPT_WRITEDATA failed with CURL error %s", curl_easy_strerror(res));
 
     res = curl_easy_perform(curl);
+    p5m_log_http_time(session, "get_stun_servers", curl);
     if (res != CURLE_OK)
     {
         if (res == CURLE_HTTP_RETURNED_ERROR)
@@ -6156,6 +6424,13 @@ static ChiakiErrorCode get_stun_servers(Session *session)
     ptr = strtok(response_data.data, "\n");
     while(ptr != NULL && session->num_stun_servers_ipv6 <= 9)
     {
+        // require the leading [ and bound the copy against the row size
+        if (ptr[0] != '[' || strlen(ptr + 1) >= sizeof(server_strings_ipv6[0]))
+        {
+            CHIAKI_LOGW(session->log, "get_stun_servers: IPv6 STUN line malformed or too long, skipping");
+            ptr = strtok(NULL, "\n");
+            continue;
+        }
         // omit leading [
         strcpy(server_strings_ipv6[session->num_stun_servers_ipv6], ptr + 1);
         session->num_stun_servers_ipv6++;

@@ -177,6 +177,11 @@ Item {
         infoDialog.open();
     }
 
+    function showUpdateDialog() {
+        updateDialog.restoreFocusItem = Window.window.activeFocusItem;
+        updateDialog.open();
+    }
+
     function showRendererFallbackDialog(reason) {
         showInfoDialog(qsTr("Renderer Fallback"),
                        qsTr("Vulkan renderer is unavailable and chiaki-ng switched to OpenGL.\n\nReason: %1").arg(reason));
@@ -285,6 +290,7 @@ Item {
         // Keep the screens out of the strip macOS hides around the camera.
         anchors.topMargin: Chiaki.window.hiddenTop
         hoverEnabled: false
+        focus: true
         initialItem: mainViewComponent
         font.pixelSize: 20
 
@@ -372,7 +378,7 @@ Item {
         }
 
         Shortcut {
-            sequence: StandardKey.Cancel
+            sequences: [StandardKey.Cancel]
             onActivated: root.closeDialog()
         }
 
@@ -402,7 +408,7 @@ Item {
         }
 
         Shortcut {
-            sequence: StandardKey.Cancel
+            sequences: [StandardKey.Cancel]
             onActivated: root.closeDialog()
         }
 
@@ -432,7 +438,7 @@ Item {
         }
 
         Shortcut {
-            sequence: StandardKey.Cancel
+            sequences: [StandardKey.Cancel]
             onActivated: root.closeDialog()
         }
 
@@ -538,6 +544,118 @@ Item {
         }
     }
 
+    // P5M: a newer release on GitHub. "Later" asks again next launch;
+    // "Skip this version" waits for the one after.
+    Dialog {
+        id: updateDialog
+        property string version
+        property string url
+        property bool pending: false
+        property Item restoreFocusItem
+        title: qsTr("Update available")
+        parent: Overlay.overlay
+        x: Math.round((root.width - width) / 2)
+        y: Math.round((root.height - height) / 2)
+        modal: true
+        Material.roundedScale: Material.MediumScale
+        onOpened: updateDialogLabel.forceActiveFocus(Qt.TabFocusReason)
+        onClosed: {
+            if (restoreFocusItem)
+                restoreFocusItem.forceActiveFocus(Qt.TabFocusReason);
+            updateDialogLabel.focus = false;
+        }
+
+        Component.onCompleted: {
+            header.horizontalAlignment = Text.AlignHCenter;
+            header.background = null;
+        }
+
+        ColumnLayout {
+            spacing: 20
+
+            Label {
+                id: updateDialogLabel
+                text: qsTr("P5M %1 is available. You have %2.").arg(updateDialog.version).arg(Qt.application.version)
+                Keys.onReturnPressed: { Chiaki.openUpdate(updateDialog.url); updateDialog.close(); }
+                Keys.onEscapePressed: updateDialog.close()
+                // Triangle on the controller arrives as Key_Yes.
+                Keys.onPressed: (event) => {
+                    if (event.key === Qt.Key_Yes) {
+                        Chiaki.skipUpdate(updateDialog.version);
+                        updateDialog.close();
+                        event.accepted = true;
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.alignment: Qt.AlignCenter
+                spacing: 20
+
+                Button {
+                    text: qsTr("Download")
+                    Material.background: Material.accent
+                    flat: true
+                    leftPadding: 50
+                    onClicked: { Chiaki.openUpdate(updateDialog.url); updateDialog.close(); }
+                    Material.roundedScale: Material.SmallScale
+
+                    Image {
+                        anchors {
+                            left: parent.left
+                            verticalCenter: parent.verticalCenter
+                            leftMargin: 12
+                        }
+                        width: 28
+                        height: 28
+                        sourceSize: Qt.size(width, height)
+                        source: root.controllerButton("cross")
+                    }
+                }
+                Button {
+                    text: qsTr("Later")
+                    Material.background: Material.accent
+                    flat: true
+                    leftPadding: 50
+                    onClicked: updateDialog.close()
+                    Material.roundedScale: Material.SmallScale
+
+                    Image {
+                        anchors {
+                            left: parent.left
+                            verticalCenter: parent.verticalCenter
+                            leftMargin: 12
+                        }
+                        width: 28
+                        height: 28
+                        sourceSize: Qt.size(width, height)
+                        source: root.controllerButton("moon")
+                    }
+                }
+                Button {
+                    text: qsTr("Skip this version")
+                    Material.background: Material.accent
+                    flat: true
+                    leftPadding: 50
+                    onClicked: { Chiaki.skipUpdate(updateDialog.version); updateDialog.close(); }
+                    Material.roundedScale: Material.SmallScale
+
+                    Image {
+                        anchors {
+                            left: parent.left
+                            verticalCenter: parent.verticalCenter
+                            leftMargin: 12
+                        }
+                        width: 28
+                        height: 28
+                        sourceSize: Qt.size(width, height)
+                        source: root.controllerButton("pyramid")
+                    }
+                }
+            }
+        }
+    }
+
     ConfirmDialog {
         id: confirmDialog
     }
@@ -560,9 +678,24 @@ Item {
 
         function onSystemDiagnosticsRequested() { root.showSystemDiagnostics(); }
 
+        function onUpdateAvailable(version, url) {
+            updateDialog.version = version;
+            updateDialog.url = url;
+            // Never on top of a game: wait for the session to end.
+            if (Chiaki.session) {
+                updateDialog.pending = true;
+                return;
+            }
+            root.showUpdateDialog();
+        }
+
         function onSessionChanged() {
             if (Chiaki.session)
                 root.showStreamView();
+            else if (updateDialog.pending) {
+                updateDialog.pending = false;
+                root.showUpdateDialog();
+            }
         }
 
         function onShowPsnView() {
@@ -602,7 +735,38 @@ Item {
 
     Component {
         id: mainViewComponent
-        MainView { }
+        MainView {
+            id: home
+
+            function restoreNavigation(fromController = false) {
+                const win = home.Window.window;
+                if (!win || !Chiaki.window.active
+                        || stack.currentItem !== home || home.StackView.status !== StackView.Active
+                        || root.restoreFocusItems.length > 0)
+                    return;
+                const item = win.activeFocusItem;
+                if (home.Overlay.overlay.visible) {
+                    if (remindDialog.opened && (!item || item === win.contentItem || item === root))
+                        remindDialog.focusAnswer();
+                    return;
+                }
+                if (fromController || !item || !item.visible || !item.enabled
+                        || item === win.contentItem || item === root || item === stack || item === home)
+                    home.repairNavigation(item);
+            }
+
+            // The native window receives focus and forwards keys to the offscreen Quick scene.
+            Connections {
+                target: Chiaki.window
+                function onActiveChanged() { Qt.callLater(home.restoreNavigation); }
+                function onControllerNavigation() { home.restoreNavigation(true); }
+            }
+            Connections {
+                target: remindDialog
+                function onClosed() { Qt.callLater(home.restoreNavigation, true); }
+            }
+            Component.onCompleted: Qt.callLater(home.restoreNavigation)
+        }
     }
 
     Component {

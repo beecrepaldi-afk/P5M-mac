@@ -18,6 +18,11 @@ class QmlSettings : public QObject
     Q_PROPERTY(bool logVerbose READ logVerbose WRITE setLogVerbose NOTIFY logVerboseChanged)
     Q_PROPERTY(bool logSanitize READ logSanitize WRITE setLogSanitize NOTIFY logSanitizeChanged)
     Q_PROPERTY(bool vSyncEnabled READ vSyncEnabled WRITE setVSyncEnabled NOTIFY vSyncEnabledChanged)
+    Q_PROPERTY(int latencyMode READ latencyMode WRITE setLatencyMode NOTIFY vSyncEnabledChanged)
+    Q_PROPERTY(bool metalFx READ metalFx WRITE setMetalFx NOTIFY vSyncEnabledChanged)
+    Q_PROPERTY(bool frameGen READ frameGen WRITE setFrameGen NOTIFY vSyncEnabledChanged)
+    Q_PROPERTY(int language READ language WRITE setLanguage NOTIFY languageChanged)
+    Q_PROPERTY(bool highRefresh READ highRefresh WRITE setHighRefresh NOTIFY vSyncEnabledChanged)
     Q_PROPERTY(int rumbleHapticsIntensity READ rumbleHapticsIntensity WRITE setRumbleHapticsIntensity NOTIFY rumbleHapticsIntensityChanged)
 #ifdef CHIAKI_GUI_ENABLE_STEAMDECK_NATIVE
     Q_PROPERTY(bool steamDeckHaptics READ steamDeckHaptics WRITE setSteamDeckHaptics NOTIFY steamDeckHapticsChanged)
@@ -34,6 +39,8 @@ class QmlSettings : public QObject
     Q_PROPERTY(bool streamerMode READ streamerMode WRITE setStreamerMode NOTIFY streamerModeChanged)
     Q_PROPERTY(float hapticOverride READ hapticOverride WRITE setHapticOverride NOTIFY hapticOverrideChanged)
     Q_PROPERTY(int macBluetoothHaptics READ macBluetoothHaptics WRITE setMacBluetoothHaptics NOTIFY macBluetoothHapticsChanged)
+    Q_PROPERTY(bool checkUpdates READ checkUpdates WRITE setCheckUpdates NOTIFY checkUpdatesChanged)
+    Q_PROPERTY(bool turnOffControllers READ turnOffControllers WRITE setTurnOffControllers NOTIFY turnOffControllersChanged)
     Q_PROPERTY(bool hdrOutput READ hdrOutput WRITE setHdrOutput NOTIFY hdrOutputChanged)
     Q_PROPERTY(int displayTargetContrast READ displayTargetContrast WRITE setDisplayTargetContrast NOTIFY displayTargetContrastChanged)
     Q_PROPERTY(int displayTargetPeak READ displayTargetPeak WRITE setDisplayTargetPeak NOTIFY displayTargetPeakChanged)
@@ -47,6 +54,7 @@ class QmlSettings : public QObject
     Q_PROPERTY(int bitrateLocalPS4 READ bitrateLocalPS4 WRITE setBitrateLocalPS4 NOTIFY bitrateLocalPS4Changed)
     Q_PROPERTY(int bitrateRemotePS4 READ bitrateRemotePS4 WRITE setBitrateRemotePS4 NOTIFY bitrateRemotePS4Changed)
     Q_PROPERTY(int bitrateLocalPS5 READ bitrateLocalPS5 WRITE setBitrateLocalPS5 NOTIFY bitrateLocalPS5Changed)
+    Q_PROPERTY(int bitrateAutoMode READ bitrateAutoMode WRITE setBitrateAutoMode NOTIFY bitrateAutoModeChanged)
     Q_PROPERTY(int bitrateRemotePS5 READ bitrateRemotePS5 WRITE setBitrateRemotePS5 NOTIFY bitrateRemotePS5Changed)
     Q_PROPERTY(int codecLocalPS5 READ codecLocalPS5 WRITE setCodecLocalPS5 NOTIFY codecLocalPS5Changed)
     Q_PROPERTY(int codecRemotePS5 READ codecRemotePS5 WRITE setCodecRemotePS5 NOTIFY codecRemotePS5Changed)
@@ -211,6 +219,16 @@ public:
     void setLogSanitize(bool enabled);
     bool vSyncEnabled() const;
     void setVSyncEnabled(bool enabled);
+    int latencyMode() const;
+    bool metalFx() const;
+    void setMetalFx(bool on);
+    bool frameGen() const;
+    void setFrameGen(bool on);
+    int language() const;
+    void setLanguage(int index);
+    bool highRefresh() const;
+    void setHighRefresh(bool on);
+    void setLatencyMode(int mode);
 
     int rumbleHapticsIntensity() const;
     void setRumbleHapticsIntensity(int intensity);
@@ -260,6 +278,10 @@ public:
     float hapticOverride() const;
     void setHapticOverride(float override);
     int macBluetoothHaptics() const;
+    bool checkUpdates() const;
+    bool turnOffControllers() const;
+    void setTurnOffControllers(bool off);
+    void setCheckUpdates(bool check);
     void setMacBluetoothHaptics(int mode);
     bool hdrOutput() const;
     void setHdrOutput(bool enabled);
@@ -277,6 +299,8 @@ public:
     void setBitrateLocalPS4(int bitrate);
     int bitrateRemotePS4() const;
     void setBitrateRemotePS4(int bitrate);
+    int bitrateAutoMode() const;
+    void setBitrateAutoMode(int mode);
     int bitrateLocalPS5() const;
     void setBitrateLocalPS5(int bitrate);
     int bitrateRemotePS5() const;
@@ -625,6 +649,7 @@ public:
     Q_INVOKABLE QString stringForStreamMenuShortcut() const;
 
 signals:
+    void languageChanged();
     void resolutionLocalPS4Changed();
     void resolutionRemotePS4Changed();
     void resolutionLocalPS5Changed();
@@ -653,6 +678,8 @@ signals:
     void hideCursorChanged();
     void hapticOverrideChanged();
     void macBluetoothHapticsChanged();
+    void checkUpdatesChanged();
+    void turnOffControllersChanged();
     void hdrOutputChanged();
     void audioVideoDisabledChanged();
     void showStreamStatsChanged();
@@ -664,6 +691,7 @@ signals:
     void bitrateLocalPS4Changed();
     void bitrateRemotePS4Changed();
     void bitrateLocalPS5Changed();
+    void bitrateAutoModeChanged();
     void bitrateRemotePS5Changed();
     void codecLocalPS5Changed();
     void codecRemotePS5Changed();

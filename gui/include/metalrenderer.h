@@ -42,6 +42,17 @@ public:
 	QSize pixelSize() const;
 
 	void setVSync(bool enabled);
+	// Without VSync: hold each commit so the flip lands in the vertical
+	// blank (the tear moves into the blanking). Off: present at once.
+	void setTearSteer(bool enabled);
+	// MetalFX spatial upscaling instead of the built-in enlarge.
+	void setMetalFx(bool enabled);
+	// Replace the PS5's repeated pictures (30 fps games streamed at 60) with
+	// predicted ones.
+	void setFrameGen(bool enabled);
+	// Variable refresh displays (ProMotion): run at their top rate instead of
+	// the stream's, so pictures wait half as long for a refresh.
+	void setHighRefresh(bool enabled);
 	void setSourceFrameRate(double fps);
 	// Chamado na thread principal quando a tela muda de capacidade ou folga.
 	void setRefreshCallback(std::function<void()> callback);

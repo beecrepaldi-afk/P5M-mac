@@ -6,6 +6,7 @@
 #include <QHash>
 #include <QStyleHints>
 #include <QGuiApplication>
+#include <QWindow>
 
 #ifdef Q_OS_MACOS
 #include "macControllerGestures.h"
@@ -27,6 +28,13 @@ static QVector<QPair<uint32_t, Qt::Key>> key_map = {
     { CHIAKI_CONTROLLER_BUTTON_R3, Qt::Key_F2},
 };
 
+static bool acceptsControllerInput(QObject *target)
+{
+    return QGuiApplication::applicationState() == Qt::ApplicationActive
+        && QGuiApplication::focusWindow() == target
+        && !QGuiApplication::modalWindow();
+}
+
 QmlController::QmlController(Controller *c, uint32_t shortcut, QObject *t, QObject *parent)
     : QObject(parent)
     , target(t)
@@ -35,6 +43,10 @@ QmlController::QmlController(Controller *c, uint32_t shortcut, QObject *t, QObje
 {
     repeat_timer = new QTimer(this);
     connect(repeat_timer, &QTimer::timeout, this, [this]() {
+        if (!acceptsControllerInput(target)) {
+            repeat_timer->stop();
+            return;
+        }
         if (!repeat_running++)
             repeat_timer->start(80);
         sendKey(pressed_key);
@@ -55,6 +67,12 @@ QmlController::QmlController(Controller *c, uint32_t shortcut, QObject *t, QObje
             buttons |= CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN;
         else if (state.left_y < -30000)
             buttons |= CHIAKI_CONTROLLER_BUTTON_DPAD_UP;
+
+        if (!acceptsControllerInput(target)) {
+            repeat_timer->stop();
+            old_buttons = buttons;
+            return;
+        }
 
         // Only the D-pad (and the stick) repeats while held. Repeating Cross
         // or Circle fired an action again every 80 ms.
