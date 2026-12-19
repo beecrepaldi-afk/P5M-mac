@@ -1772,6 +1772,17 @@ static ChiakiErrorCode stream_connection_send_streaminfo_ack(ChiakiStreamConnect
 	// and a lowered bitrate (the per-network learning) also spreads the bursts.
 	// P5M_SIA_BW=kbps overrides it, 0 leaves the ack empty; P5M_SIA_LOSS=f adds loss.
 	uint32_t sia_kbps = stream_connection->session->connect_info.video_profile.bitrate;
+	// The PS5's encoder stops after the first frame ("video send timeout -
+	// AvCap") when a frame's share of the bandwidth passes about 4 Mbit:
+	// measured 19/12, 60 fps clean at 250 Mbps and dead at 275; 30 fps clean
+	// at 120 and dead at 150. Cap the ask by the frame rate.
+	const unsigned p5m_fps = stream_connection->session->connect_info.video_profile.max_fps;
+	const uint32_t sia_cap = p5m_fps && p5m_fps <= 30 ? 120000 : 250000;
+	if(sia_kbps > sia_cap)
+	{
+		CHIAKI_LOGI(stream_connection->log, "P5M: bitrate %u kbps lowered to %u kbps, the PS5's encoder limit at %u fps", sia_kbps, sia_cap, p5m_fps);
+		sia_kbps = sia_cap;
+	}
 	const char *sia_bw = getenv("P5M_SIA_BW");
 	if(sia_bw && *sia_bw)
 		sia_kbps = (uint32_t)atoi(sia_bw);

@@ -323,6 +323,11 @@ StreamSessionConnectInfo::StreamSessionConnectInfo(
 	// remote connection
 	else
 		video_profile = chiaki_target_is_ps5(target) ? settings->GetVideoProfileRemotePS5(): settings->GetVideoProfileRemotePS4();
+	// P5M: frame generation replaces the repeats the PS5 sends when a 30 fps
+	// game is streamed at 60. Asked for 30, the PS5 sends no repeats and frame
+	// generation has nothing to work on, so ask for 60 while it is on.
+	if(settings->GetFrameGenEnabled() && video_profile.max_fps < 60)
+		video_profile.max_fps = 60;
 	this->target = target;
 	this->nickname = std::move(nickname);
 	this->host = std::move(host);

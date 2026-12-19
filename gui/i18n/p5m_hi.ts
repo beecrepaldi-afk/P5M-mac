@@ -166,8 +166,8 @@
     </message>
     <message>
         <location filename="../src/qml/BasicSettingsDialog.qml" line="87"/>
-        <source>Predicts motion between frames when a 30 fps game repeats each picture consistently. Fast motion may blur edges. For experimental 60 to 120 fps, also enable High refresh and Smooth on a 120 Hz ProMotion display.</source>
-        <translation>जब 30 fps का गेम हर फ़्रेम को नियमित रूप से दोहराता है, तो बीच की गति का अनुमान लगाता है। तेज़ गति में किनारे धुंधले हो सकते हैं। 60 से 120 fps का प्रयोग करने के लिए 120 Hz ProMotion डिस्प्ले पर हाई रिफ़्रेश और स्मूद मोड भी चालू करें।</translation>
+        <source>Predicts motion between frames when a 30 fps game repeats each picture consistently. While on, P5M asks the PS5 for 60 fps so those repeats arrive. Fast motion may blur edges. For experimental 60 to 120 fps, also enable High refresh and Smooth on a 120 Hz ProMotion display.</source>
+        <translation>जब 30 fps का गेम हर फ़्रेम को नियमित रूप से दोहराता है, तो बीच की गति का अनुमान लगाता है। चालू रहने पर P5M PS5 से 60 fps माँगता है, ताकि वे दोहराए गए फ़्रेम आएँ। तेज़ गति में किनारे धुंधले हो सकते हैं। 60 से 120 fps का प्रयोग करने के लिए 120 Hz ProMotion डिस्प्ले पर हाई रिफ़्रेश और स्मूद मोड भी चालू करें।</translation>
     </message>
     <message>
         <location filename="../src/qml/BasicSettingsDialog.qml" line="92"/>
@@ -226,8 +226,8 @@
     </message>
     <message>
         <location filename="../src/qml/BasicSettingsDialog.qml" line="116"/>
-        <source>What is asked of the PS5, at home and away. Automatic uses the resolution&apos;s default. The PS5 encodes with a variable rate: in calm scenes it sends less than asked, and the stats show what it aims at and what arrives. Above 100 Mbps is for a strong home network; the PS5 drops the stream if asked for more than 250.</source>
-        <translation>घर पर और बाहर PS5 से जो माँगा जाता है। ऑटोमैटिक रेज़ोल्यूशन का डिफ़ॉल्ट इस्तेमाल करता है। PS5 वेरिएबल रेट से एन्कोड करता है: शांत दृश्यों में वह माँगे से कम भेजता है, और आँकड़े दिखाते हैं कि वह किसे लक्ष्य बनाता है और क्या पहुँचता है। 100 Mbps से ऊपर केवल मज़बूत घरेलू नेटवर्क के लिए है; 250 से ज़्यादा माँगने पर PS5 स्ट्रीम बंद कर देता है।</translation>
+        <source>What is asked of the PS5, at home and away. Automatic uses the resolution&apos;s default. The PS5 encodes with a variable rate: in calm scenes it sends less than asked, and the stats show what it aims at and what arrives. Above 100 Mbps is for a strong home network. The PS5 takes up to 250 Mbps at 60 fps and 120 Mbps at 30 fps; P5M lowers a higher choice to that.</source>
+        <translation>घर पर और बाहर PS5 से जो माँगा जाता है। ऑटोमैटिक रेज़ोल्यूशन का डिफ़ॉल्ट इस्तेमाल करता है। PS5 वेरिएबल रेट से एन्कोड करता है: शांत दृश्यों में वह माँगे से कम भेजता है, और आँकड़े दिखाते हैं कि वह किसे लक्ष्य बनाता है और क्या पहुँचता है। 100 Mbps से ऊपर केवल मज़बूत घरेलू नेटवर्क के लिए है। PS5 60 fps पर 250 Mbps तक और 30 fps पर 120 Mbps तक लेता है; इससे ऊँचा चुनाव P5M उस सीमा तक घटा देता है।</translation>
     </message>
     <message>
         <location filename="../src/qml/BasicSettingsDialog.qml" line="117"/>
@@ -4599,12 +4599,12 @@ This enables:
 <context>
     <name>StreamSession</name>
     <message>
-        <location filename="../src/streamsession.cpp" line="636"/>
+        <location filename="../src/streamsession.cpp" line="641"/>
         <source>Invalid Account-ID</source>
         <translation>अमान्य अकाउंट-ID</translation>
     </message>
     <message>
-        <location filename="../src/streamsession.cpp" line="636"/>
+        <location filename="../src/streamsession.cpp" line="641"/>
         <source>The PSN Account-ID must be exactly %1 bytes encoded as base64.</source>
         <translation>PSN अकाउंट-ID ठीक %1 बाइट की होनी चाहिए, base64 में एन्कोड की हुई।</translation>
     </message>

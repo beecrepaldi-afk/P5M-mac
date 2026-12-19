@@ -166,8 +166,8 @@
     </message>
     <message>
         <location filename="../src/qml/BasicSettingsDialog.qml" line="87"/>
-        <source>Predicts motion between frames when a 30 fps game repeats each picture consistently. Fast motion may blur edges. For experimental 60 to 120 fps, also enable High refresh and Smooth on a 120 Hz ProMotion display.</source>
-        <translation>当 30 fps 游戏规律地重复每一帧时，预测帧间运动。快速移动时边缘可能模糊。要试用 60 转 120 fps，请在 120 Hz ProMotion 显示屏上同时启用高刷新率和流畅模式。</translation>
+        <source>Predicts motion between frames when a 30 fps game repeats each picture consistently. While on, P5M asks the PS5 for 60 fps so those repeats arrive. Fast motion may blur edges. For experimental 60 to 120 fps, also enable High refresh and Smooth on a 120 Hz ProMotion display.</source>
+        <translation>当 30 fps 游戏规律地重复每一帧时，预测帧间运动。开启时，P5M 会向 PS5 请求 60 fps，以便收到这些重复画面。快速移动时边缘可能模糊。要试用 60 转 120 fps，请在 120 Hz ProMotion 显示屏上同时启用高刷新率和流畅模式。</translation>
     </message>
     <message>
         <location filename="../src/qml/BasicSettingsDialog.qml" line="92"/>
@@ -226,8 +226,8 @@
     </message>
     <message>
         <location filename="../src/qml/BasicSettingsDialog.qml" line="116"/>
-        <source>What is asked of the PS5, at home and away. Automatic uses the resolution&apos;s default. The PS5 encodes with a variable rate: in calm scenes it sends less than asked, and the stats show what it aims at and what arrives. Above 100 Mbps is for a strong home network; the PS5 drops the stream if asked for more than 250.</source>
-        <translation>向 PS5 请求的码率，在家和外出时均适用。“自动”使用该分辨率的默认值。PS5 使用可变码率编码：在平静的场景中发送的数据少于请求值，统计信息会显示目标码率和实际到达的码率。 超过 100 Mbps 仅适用于强大的家庭网络；如果要求超过 250，PS5 会中断串流。</translation>
+        <source>What is asked of the PS5, at home and away. Automatic uses the resolution&apos;s default. The PS5 encodes with a variable rate: in calm scenes it sends less than asked, and the stats show what it aims at and what arrives. Above 100 Mbps is for a strong home network. The PS5 takes up to 250 Mbps at 60 fps and 120 Mbps at 30 fps; P5M lowers a higher choice to that.</source>
+        <translation>向 PS5 请求的码率，在家和外出时均适用。“自动”使用该分辨率的默认值。PS5 使用可变码率编码：在平静的场景中发送的数据少于请求值，统计信息会显示目标码率和实际到达的码率。 超过 100 Mbps 仅适用于强大的家庭网络。PS5 在 60 fps 时最高接受 250 Mbps，在 30 fps 时最高 120 Mbps；更高的选择会被 P5M 降到该值。</translation>
     </message>
     <message>
         <location filename="../src/qml/BasicSettingsDialog.qml" line="117"/>
@@ -4599,12 +4599,12 @@ This enables:
 <context>
     <name>StreamSession</name>
     <message>
-        <location filename="../src/streamsession.cpp" line="636"/>
+        <location filename="../src/streamsession.cpp" line="641"/>
         <source>Invalid Account-ID</source>
         <translation>无效的账户 ID</translation>
     </message>
     <message>
-        <location filename="../src/streamsession.cpp" line="636"/>
+        <location filename="../src/streamsession.cpp" line="641"/>
         <source>The PSN Account-ID must be exactly %1 bytes encoded as base64.</source>
         <translation>PSN 账户 ID 必须是以 base64 编码的 %1 字节。</translation>
     </message>
