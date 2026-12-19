@@ -119,6 +119,10 @@ public:
     // P5M: update notice (GitHub releases); "skip" waits for a newer one.
     Q_INVOKABLE void skipUpdate(const QString &version);
     Q_INVOKABLE void openUpdate(const QString &url);
+    // P5M: downloads the release ZIP, checks it and swaps the app in place,
+    // then relaunches. Files the app downloads carry no quarantine mark, so
+    // macOS doesn't block the new version. Falls back to the release page.
+    Q_INVOKABLE void installUpdate();
     int runSystemAction(const QString &action, const QString &console_id);
     void refreshSystemConsoles();
     void captureSystemSessionMetrics(StreamSession *source);
@@ -251,6 +255,8 @@ signals:
     void systemIntegrationChanged();
     void systemDiagnosticsRequested();
     void updateAvailable(const QString &version, const QString &url);
+    void updateProgress(double fraction, bool installing);
+    void updateFailed(const QString &reason);
     void sessionChanged(StreamSession *session);
     void psnConnect(StreamSession *session, const QString &duid, const bool &ps5);
     void showPsnView();
@@ -283,6 +289,8 @@ signals:
     void psnLoginAccountIdError(const QString &error);
 
 private:
+    // P5M updater: the ZIP of the newest release and GitHub's SHA-256 for it.
+    QString p5m_update_zip_url, p5m_update_digest, p5m_update_page;
     void checkForUpdates();
     QString system_model_status = QStringLiteral("Checking local model availability...");
     QString system_session_summary = QStringLiteral("Play a session to collect a diagnostic summary.");

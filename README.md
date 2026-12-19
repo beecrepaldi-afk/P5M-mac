@@ -2,6 +2,20 @@
 
 P5M is an Apple Silicon Remote Play app based on chiaki-ng. It adds a Metal renderer, controller navigation, HDR interface fixes and macOS Shortcuts integrations.
 
+## Install
+
+Requires macOS 27 on a Mac with Apple silicon.
+
+**Easiest: one line in Terminal.** It downloads the newest release from this page, checks it against the checksum GitHub publishes, and puts P5M in Applications. macOS opens it without any warning. The script is short and readable: [`mac/install.sh`](mac/install.sh).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/beecrepaldi-afk/P5M-mac/mac/mac/install.sh | bash
+```
+
+**Or download the DMG** from [Releases](https://github.com/beecrepaldi-afk/P5M-mac/releases/latest), open it and drag P5M onto Applications. P5M isn't notarized by Apple, so the first time macOS says it can't be opened: open **System Settings › Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
+
+**Updates install from the app.** When a new version is out, P5M offers it on launch: choose **Update** and it downloads, checks and reopens itself, with no warning from macOS.
+
 ## What's new in P5M
 
 P5M grew out of chiaki-ng, the open-source project that brings the PS5 to other screens. Starting from that base, we rebuilt everything you see, hear and feel for the Mac — and went further than open-source players had gone.

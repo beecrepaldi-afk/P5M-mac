@@ -804,43 +804,63 @@ Reason: %1</source>
         <translation>ठीक है</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="555"/>
+        <location filename="../src/qml/Main.qml" line="559"/>
         <source>Update available</source>
         <translation>अपडेट उपलब्ध है</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="578"/>
+        <location filename="../src/qml/Main.qml" line="606"/>
+        <source>The update didn&apos;t install: %1</source>
+        <translation>अपडेट इंस्टॉल नहीं हुआ: %1</translation>
+    </message>
+    <message>
+        <location filename="../src/qml/Main.qml" line="607"/>
+        <source>Installing P5M %1. It reopens by itself in a moment.</source>
+        <translation>P5M %1 इंस्टॉल हो रहा है। यह कुछ ही पल में अपने आप फिर खुलेगा।</translation>
+    </message>
+    <message>
+        <location filename="../src/qml/Main.qml" line="608"/>
+        <source>Downloading P5M %1... %2%</source>
+        <translation>P5M %1 डाउनलोड हो रहा है... %2%</translation>
+    </message>
+    <message>
+        <location filename="../src/qml/Main.qml" line="609"/>
         <source>P5M %1 is available. You have %2.</source>
         <translation>P5M %1 उपलब्ध है। आपके पास %2 है।</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="596"/>
-        <source>Download</source>
-        <translation>डाउनलोड करें</translation>
+        <location filename="../src/qml/Main.qml" line="640"/>
+        <source>Try again</source>
+        <translation>फिर कोशिश करें</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="616"/>
+        <location filename="../src/qml/Main.qml" line="640"/>
+        <source>Update</source>
+        <translation>अपडेट करें</translation>
+    </message>
+    <message>
+        <location filename="../src/qml/Main.qml" line="660"/>
         <source>Later</source>
         <translation>बाद में</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="636"/>
+        <location filename="../src/qml/Main.qml" line="680"/>
         <source>Skip this version</source>
         <translation>यह संस्करण छोड़ें</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="725"/>
-        <location filename="../src/qml/Main.qml" line="727"/>
+        <location filename="../src/qml/Main.qml" line="769"/>
+        <location filename="../src/qml/Main.qml" line="771"/>
         <source>Registration Type</source>
         <translation>रजिस्ट्रेशन का प्रकार</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="725"/>
+        <location filename="../src/qml/Main.qml" line="769"/>
         <source>Would you like to use automatic registration?</source>
         <translation>क्या आप ऑटोमैटिक रजिस्ट्रेशन इस्तेमाल करना चाहेंगे?</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="727"/>
+        <location filename="../src/qml/Main.qml" line="771"/>
         <source>Would you like to use automatic registration (must be main PS4 console registered to your PSN)?</source>
         <translation>क्या आप ऑटोमैटिक रजिस्ट्रेशन इस्तेमाल करना चाहेंगे (आपके PSN में रजिस्टर्ड मुख्य PS4 कंसोल होना ज़रूरी है)?</translation>
     </message>
@@ -2520,101 +2540,146 @@ This enables:
 <context>
     <name>QmlBackend</name>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="454"/>
-        <location filename="../src/qmlbackend.cpp" line="860"/>
+        <location filename="../src/qmlbackend.cpp" line="455"/>
+        <location filename="../src/qmlbackend.cpp" line="995"/>
         <source>Remote Play session</source>
         <translation>Remote Play सत्र</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="509"/>
+        <location filename="../src/qmlbackend.cpp" line="510"/>
         <source>The diagnostic summary will be available when this session ends.</source>
         <translation>यह सत्र खत्म होने पर निदान सारांश उपलब्ध होगा।</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="902"/>
+        <location filename="../src/qmlbackend.cpp" line="664"/>
+        <source>Couldn&apos;t make a temporary folder.</source>
+        <translation>अस्थायी फ़ोल्डर नहीं बन सका।</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="693"/>
+        <source>The download failed: %1</source>
+        <translation>डाउनलोड विफल रहा: %1</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="695"/>
+        <source>The download doesn&apos;t match GitHub&apos;s checksum. Nothing was changed.</source>
+        <translation>डाउनलोड GitHub के चेकसम से मेल नहीं खाता। कुछ भी नहीं बदला गया।</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="701"/>
+        <source>Couldn&apos;t unpack the update.</source>
+        <translation>अपडेट को खोला नहीं जा सका।</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="704"/>
+        <source>The update has no app inside.</source>
+        <translation>अपडेट के अंदर ऐप नहीं है।</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="709"/>
+        <source>The update&apos;s signature doesn&apos;t verify. Nothing was changed.</source>
+        <translation>अपडेट का हस्ताक्षर सत्यापित नहीं हुआ। कुछ भी नहीं बदला गया।</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="712"/>
+        <source>The update isn&apos;t P5M. Nothing was changed.</source>
+        <translation>यह अपडेट P5M नहीं है। कुछ भी नहीं बदला गया।</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="720"/>
+        <source>Couldn&apos;t prepare the update.</source>
+        <translation>अपडेट तैयार नहीं हो सका।</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="744"/>
+        <source>Couldn&apos;t start the update.</source>
+        <translation>अपडेट शुरू नहीं हो सका।</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="1037"/>
         <source>PS4 Console Unregistered</source>
         <translation>PS4 कंसोल रजिस्टर नहीं है</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="902"/>
+        <location filename="../src/qmlbackend.cpp" line="1037"/>
         <source>Can&apos;t proceed...please register your PS4 console locally</source>
         <translation>आगे नहीं बढ़ सकते...कृपया अपना PS4 कंसोल स्थानीय रूप से रजिस्टर करें</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1121"/>
-        <location filename="../src/qmlbackend.cpp" line="1294"/>
+        <location filename="../src/qmlbackend.cpp" line="1256"/>
+        <location filename="../src/qmlbackend.cpp" line="1429"/>
         <source>Stream failed</source>
         <translation>स्ट्रीम विफल रही</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1121"/>
+        <location filename="../src/qmlbackend.cpp" line="1256"/>
         <source>Failed to start Stream Session: %1</source>
         <translation>स्ट्रीम सत्र शुरू करने में विफल: %1</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1294"/>
+        <location filename="../src/qmlbackend.cpp" line="1429"/>
         <source>Failed to initialize Stream Session: %1</source>
         <translation>स्ट्रीम सत्र आरंभ करने में विफल: %1</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1370"/>
+        <location filename="../src/qmlbackend.cpp" line="1505"/>
         <source>Chiaki Session has quit</source>
         <translation>Chiaki सत्र बंद हो गया है</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1372"/>
+        <location filename="../src/qmlbackend.cpp" line="1507"/>
         <source>Reason</source>
         <translation>कारण</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1373"/>
+        <location filename="../src/qmlbackend.cpp" line="1508"/>
         <source>Session has quit</source>
         <translation>सत्र बंद हो गया है</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1617"/>
+        <location filename="../src/qmlbackend.cpp" line="1752"/>
         <source>Invalid Account-ID</source>
         <translation>अमान्य अकाउंट-ID</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1617"/>
+        <location filename="../src/qmlbackend.cpp" line="1752"/>
         <source>The PSN Account-ID must be exactly %1 bytes encoded as base64.</source>
         <translation>PSN अकाउंट-ID ठीक %1 बाइट की होनी चाहिए, base64 में एन्कोड की हुई।</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1705"/>
+        <location filename="../src/qmlbackend.cpp" line="1840"/>
         <source>PS4 Console Not Main</source>
         <translation>PS4 कंसोल मुख्य नहीं है</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1705"/>
+        <location filename="../src/qmlbackend.cpp" line="1840"/>
         <source>Can&apos;t proceed...%1 is not your main PS4 console in PSN</source>
         <translation>आगे नहीं बढ़ सकते...%1 PSN में आपका मुख्य PS4 कंसोल नहीं है</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1757"/>
+        <location filename="../src/qmlbackend.cpp" line="1892"/>
         <source>Local explanation in progress</source>
         <translation>स्थानीय व्याख्या जारी है</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1757"/>
+        <location filename="../src/qmlbackend.cpp" line="1892"/>
         <source>Wait for the local explanation to finish before starting another session.</source>
         <translation>दूसरा सत्र शुरू करने से पहले स्थानीय व्याख्या पूरी होने का इंतज़ार करें।</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="2072"/>
+        <location filename="../src/qmlbackend.cpp" line="2207"/>
         <source>Wakeup failed</source>
         <translation>चालू करना विफल रहा</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="2072"/>
+        <location filename="../src/qmlbackend.cpp" line="2207"/>
         <source>Failed to send Wakeup packet:
 %1</source>
         <translation>Wakeup पैकेट भेजने में विफल:
 %1</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="2918"/>
+        <location filename="../src/qmlbackend.cpp" line="3053"/>
         <source>Duration: %1 min
 Lost frames: %2
 Final bitrate sample: %3 Mbps
@@ -2625,23 +2690,23 @@ Final packet loss sample: %4%</source>
 अंतिम पैकेट लॉस नमूना: %4%</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="3063"/>
+        <location filename="../src/qmlbackend.cpp" line="3198"/>
         <source>Local Apple Intelligence is available on supported Macs only.</source>
         <translation>स्थानीय Apple Intelligence केवल समर्थित Mac पर उपलब्ध है।</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="3074"/>
+        <location filename="../src/qmlbackend.cpp" line="3209"/>
         <source>Preparing a local explanation...</source>
         <translation>स्थानीय व्याख्या तैयार की जा रही है...</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="3171"/>
-        <location filename="../src/qmlbackend.cpp" line="3195"/>
+        <location filename="../src/qmlbackend.cpp" line="3306"/>
+        <location filename="../src/qmlbackend.cpp" line="3330"/>
         <source>Could not create the report.</source>
         <translation>रिपोर्ट नहीं बनाई जा सकी।</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="3208"/>
+        <location filename="../src/qmlbackend.cpp" line="3343"/>
         <source>The report %1 is on your Desktop. Your browser opened a new issue: describe what happened and drag the file onto it.
 
 The diary inside has addresses, accounts and keys removed. You need a free GitHub account to send it.</source>

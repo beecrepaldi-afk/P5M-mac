@@ -46,6 +46,7 @@
 #include <QDir>
 #include <QFile>
 #include <QProcess>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QTemporaryDir>
@@ -571,7 +572,7 @@ void QmlBackend::checkForUpdates()
             qCInfo(chiakiGui) << "Update check failed:" << reply->errorString();
             return;
         }
-        QString best, best_url;
+        QString best, best_url, best_zip, best_digest;
         for (const QJsonValue &v : QJsonDocument::fromJson(reply->readAll()).array()) {
             const QJsonObject release = v.toObject();
             if (release.value("draft").toBool())
@@ -582,6 +583,20 @@ void QmlBackend::checkForUpdates()
             if (best.isEmpty() || p5m_compare_versions(tag, best) > 0) {
                 best = tag;
                 best_url = release.value("html_url").toString();
+                best_zip.clear();
+                best_digest.clear();
+                for (const QJsonValue &a : release.value("assets").toArray()) {
+                    const QJsonObject asset = a.toObject();
+                    const QString name = asset.value("name").toString();
+                    if (name.startsWith("P5M-") && name.endsWith(".zip")) {
+                        best_zip = asset.value("browser_download_url").toString();
+                        best_digest = asset.value("digest").toString();
+                        if (best_digest.startsWith("sha256:"))
+                            best_digest = best_digest.mid(7);
+                        else
+                            best_digest.clear();
+                    }
+                }
             }
         }
         // P5M_PRETEND_VERSION=0.1.0-beta.1 shows the notice on a current build (testing).
@@ -598,7 +613,10 @@ void QmlBackend::checkForUpdates()
         }
         if (!best_url.startsWith("https://github.com/beecrepaldi-afk/P5M-mac/"))
             best_url = "https://github.com/beecrepaldi-afk/P5M-mac/releases";
-        qCInfo(chiakiGui) << "Update check:" << version << "available";
+        p5m_update_page = best_url;
+        p5m_update_zip_url = best_zip.startsWith("https://github.com/beecrepaldi-afk/P5M-mac/releases/download/") ? best_zip : QString();
+        p5m_update_digest = best_digest;
+        qCInfo(chiakiGui) << "Update check:" << version << "available" << (p5m_update_zip_url.isEmpty() || p5m_update_digest.isEmpty() ? "(page only)" : "(installable)");
         emit updateAvailable(version, best_url);
     });
 #endif
@@ -612,6 +630,123 @@ void QmlBackend::skipUpdate(const QString &version)
 void QmlBackend::openUpdate(const QString &url)
 {
     QDesktopServices::openUrl(QUrl(url));
+}
+
+// P5M updater (p5m_update_*): download, check, swap, relaunch.
+// The checks, in order: the ZIP comes from this repository's releases, its
+// SHA-256 matches the digest GitHub publishes, the app inside verifies with
+// codesign and has P5M's bundle id. Only then is the running app replaced,
+// by a small script that waits for this process to end. Anything off and
+// nothing is touched: the release page opens instead.
+void QmlBackend::installUpdate()
+{
+#ifdef P5M_MAC_VERSION
+    const QString bundle = QDir(QCoreApplication::applicationDirPath() + "/../..").canonicalPath();
+    const QString folder = QFileInfo(bundle).absolutePath();
+    const bool movable = bundle.endsWith(".app") && !bundle.contains("/AppTranslocation/")
+        && !bundle.startsWith("/Volumes/") && QFileInfo(folder).isWritable();
+    if (p5m_update_zip_url.isEmpty() || p5m_update_digest.isEmpty() || !movable) {
+        qCInfo(chiakiGui) << "P5M update: opening the release page (zip" << !p5m_update_zip_url.isEmpty()
+                          << "digest" << !p5m_update_digest.isEmpty() << "app folder writable" << movable << ")";
+        openUpdate(p5m_update_page.isEmpty() ? QStringLiteral("https://github.com/beecrepaldi-afk/P5M-mac/releases") : p5m_update_page);
+        emit updateFailed(QString());
+        return;
+    }
+    auto *net = new QNetworkAccessManager(this);
+    QNetworkRequest request{QUrl(p5m_update_zip_url)};
+    request.setRawHeader("User-Agent", "P5M/" P5M_MAC_VERSION);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    QNetworkReply *reply = net->get(request);
+    auto *work = new QTemporaryDir(QDir::tempPath() + "/p5m-update-XXXXXX");
+    auto *zip = new QFile(work->filePath("P5M.zip"));
+    if (!work->isValid() || !zip->open(QIODevice::WriteOnly)) {
+        reply->abort();
+        emit updateFailed(tr("Couldn't make a temporary folder."));
+        return;
+    }
+    auto *hash = new QCryptographicHash(QCryptographicHash::Sha256);
+    connect(reply, &QNetworkReply::readyRead, this, [reply, zip, hash]() {
+        const QByteArray chunk = reply->readAll();
+        hash->addData(chunk);
+        zip->write(chunk);
+    });
+    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 got, qint64 total) {
+        if (total > 0)
+            emit updateProgress(double(got) / double(total), false);
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, net, work, zip, hash, bundle, folder]() {
+        const QByteArray rest = reply->readAll();
+        hash->addData(rest);
+        zip->write(rest);
+        zip->close();
+        const QString digest = QString::fromLatin1(hash->result().toHex());
+        delete hash;
+        delete zip;
+        reply->deleteLater();
+        net->deleteLater();
+        auto failed = [this, work](const QString &why) {
+            qCWarning(chiakiGui) << "P5M update failed:" << why;
+            delete work;
+            emit updateFailed(why);
+        };
+        if (reply->error() != QNetworkReply::NoError)
+            return failed(tr("The download failed: %1").arg(reply->errorString()));
+        if (digest != p5m_update_digest)
+            return failed(tr("The download doesn't match GitHub's checksum. Nothing was changed."));
+        emit updateProgress(1.0, true);
+        const QString out = work->filePath("out");
+        QProcess unzip;
+        unzip.start("/usr/bin/ditto", {"-x", "-k", work->filePath("P5M.zip"), out});
+        if (!unzip.waitForFinished(120000) || unzip.exitCode() != 0)
+            return failed(tr("Couldn't unpack the update."));
+        const QStringList apps = QDir(out).entryList({"*.app"}, QDir::Dirs);
+        if (apps.size() != 1)
+            return failed(tr("The update has no app inside."));
+        const QString fresh = out + "/" + apps.first();
+        QProcess verify;
+        verify.start("/usr/bin/codesign", {"--verify", "--deep", "--strict", fresh});
+        if (!verify.waitForFinished(120000) || verify.exitCode() != 0)
+            return failed(tr("The update's signature doesn't verify. Nothing was changed."));
+        QSettings plist(fresh + "/Contents/Info.plist", QSettings::NativeFormat);
+        if (plist.value("CFBundleIdentifier").toString() != QStringLiteral("io.github.beecrepaldi-afk.p5m.mac"))
+            return failed(tr("The update isn't P5M. Nothing was changed."));
+        // The swap runs after this process ends: move the old app aside, put
+        // the new one in as P5M.app, drop the old one, open the new one. If the
+        // move in fails, the old app is put back.
+        const QString target = folder + "/P5M.app";
+        const QString script = work->filePath("p5m-swap.sh");
+        QFile sh(script);
+        if (!sh.open(QIODevice::WriteOnly | QIODevice::Text))
+            return failed(tr("Couldn't prepare the update."));
+        sh.write(R"(#!/bin/bash
+# P5M updater swap (p5m-swap.sh)
+pid="$1"; old="$2"; new="$3"; target="$4"; work="$5"
+for i in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+aside="$old.p5m-old"
+rm -rf "$aside"
+mv "$old" "$aside" || exit 1
+if ditto "$new" "$target"; then
+  xattr -dr com.apple.quarantine "$target" 2>/dev/null
+  rm -rf "$aside"
+else
+  rm -rf "$target"; mv "$aside" "$old"; target="$old"
+fi
+open "$target"
+rm -rf "$work"
+)");
+        sh.close();
+        work->setAutoRemove(false);
+        const QString work_path = work->path();
+        delete work;
+        qCInfo(chiakiGui) << "P5M update: verified, swapping" << bundle << "->" << target;
+        if (!QProcess::startDetached("/bin/bash", {script, QString::number(QCoreApplication::applicationPid()), bundle, fresh, target, work_path})) {
+            QDir(work_path).removeRecursively();
+            emit updateFailed(tr("Couldn't start the update."));
+            return;
+        }
+        QCoreApplication::quit();
+    });
+#endif
 }
 
 bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer, bool use_metal_renderer)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Empacota uma cópia independente; nunca altera a saída do compilador."""
 import argparse
+import tempfile
 import hashlib
 from functools import lru_cache
 import json
@@ -475,6 +476,94 @@ def sign(app, identity, entitlements):
     run('codesign', '--verify', '--deep', '--strict', '--verbose=2', app)
 
 
+def p5m_make_dmg(app, identity):
+    """P5M: drag-to-Applications disk image next to the app (P5M-<version>.dmg).
+
+    The window opens with the app on the left, an Applications link on the
+    right and the install steps under them (mac/dmg/p5m-dmg-background.tiff,
+    drawn by mac/dmg/p5m_dmg_background.swift). Finder lays it out from a .DS_Store written through AppleScript; if
+    Finder can't be scripted the image is still made, just without the layout.
+    """
+    dmg = app.with_suffix('.dmg')
+    if dmg.exists():
+        raise RuntimeError('Disk image exists; choose a new output name')
+    volume = 'P5M'
+    with tempfile.TemporaryDirectory(prefix='p5m-dmg-') as scratch:
+        staging = Path(scratch) / volume
+        staging.mkdir()
+        # Plain name inside the image, so the copy in Applications isn't versioned.
+        run('ditto', app, staging / 'P5M.app')
+        (staging / 'Applications').symlink_to('/Applications')
+        background = ROOT / 'mac/dmg/p5m-dmg-background.tiff'
+        if background.is_file():
+            (staging / '.background').mkdir()
+            shutil.copy2(background, staging / '.background/background.tiff')
+        rw = Path(scratch) / 'p5m-rw.dmg'
+        run('hdiutil', 'create', '-quiet', '-volname', volume, '-srcfolder', staging,
+            '-fs', 'APFS', '-format', 'UDRW', rw)
+        attach = subprocess.run(['hdiutil', 'attach', '-readwrite', '-noverify', '-noautoopen',
+                                 '-mountrandom', scratch, rw], check=True, capture_output=True, text=True)
+        mount = attach.stdout.strip().splitlines()[-1].split('\t')[-1].strip()
+        try:
+            layout = f"""
+tell application "Finder"
+  set d to disk (POSIX file "{mount}" as alias)
+  open d
+  set w to container window of d
+  set current view of w to icon view
+  set toolbar visible of w to false
+  set statusbar visible of w to false
+  set bounds of w to {{200, 200, 800, 572}}
+  set o to icon view options of w
+  set arrangement of o to not arranged
+  set icon size of o to 112
+  set text size of o to 13
+  try
+    set background picture of o to file ".background:background.tiff" of d
+  end try
+  set position of item "P5M.app" of d to {{150, 140}}
+  set position of item "Applications" of d to {{450, 140}}
+  update d without registering applications
+  delay 1
+  close w
+end tell"""
+            if subprocess.run(['osascript', '-e', layout], capture_output=True, text=True, timeout=60).returncode != 0:
+                print('P5M dmg: Finder layout skipped (Finder not scriptable here)', flush=True)
+            shutil.rmtree(Path(mount) / '.fseventsd', ignore_errors=True)
+            subprocess.run(['sync'])
+        finally:
+            run('hdiutil', 'detach', '-quiet', mount)
+        run('hdiutil', 'convert', '-quiet', rw, '-format', 'ULMO', '-o', dmg)
+    if identity != '-':
+        run('codesign', '--force', '--sign', identity, '--timestamp', dmg)
+    run('hdiutil', 'verify', '-quiet', dmg)
+    return dmg
+
+
+def p5m_notarize(submission, app, profile):
+    """P5M: send to Apple's notary service, wait, then staple the ticket.
+
+    Stapling lets Gatekeeper accept the download offline. The app is stapled
+    too, so the ZIP made afterwards carries the ticket as well.
+    """
+    if submission.suffix == '.app':
+        upload = submission.with_suffix('.notary.zip')
+        run('ditto', '-c', '-k', '--keepParent', submission, upload)
+    else:
+        upload = submission
+    result = subprocess.run(['xcrun', 'notarytool', 'submit', upload, '--keychain-profile', profile,
+                             '--wait', '--output-format', 'json'], capture_output=True, text=True)
+    print(result.stdout + result.stderr, flush=True)
+    if result.returncode != 0 or '"status":"Accepted"' not in result.stdout.replace(' ', ''):
+        raise RuntimeError('Notarization was not accepted; see `xcrun notarytool log <id> --keychain-profile ' + profile + '`')
+    if upload != submission:
+        upload.unlink()
+    for item in ([submission] if submission == app else [submission, app]):
+        run('xcrun', 'stapler', 'staple', item)
+        run('xcrun', 'stapler', 'validate', item)
+    run('spctl', '--assess', '--type', 'execute', '--verbose=2', app)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path, default=ROOT / 'build-mac/gui/chiaki.app')
@@ -485,6 +574,8 @@ def main():
     parser.add_argument('--audit-only', type=Path)
     parser.add_argument('--identity', default='-', help='Installed Developer ID identity, or - for local ad-hoc signature')
     parser.add_argument('--entitlements', type=Path, help='Reviewed entitlements for Developer ID / WebEngine')
+    parser.add_argument('--no-dmg', action='store_true', help='Skip the drag-to-Applications disk image')
+    parser.add_argument('--notary-profile', help='notarytool Keychain profile (made once with xcrun notarytool store-credentials); notarizes and staples the DMG and the app')
     parser.add_argument('--macdeployqt', default=shutil.which('macdeployqt'))
     parser.add_argument('--bottle-tag', choices=sorted(BOTTLE_TAG_MACOS),
                         help='Swap Homebrew binaries built for a newer macOS for the bottles of this tag (e.g. arm64_tahoe for macOS 26)')
@@ -555,8 +646,15 @@ def main():
     archive = app.with_suffix('.zip')
     if archive.exists():
         raise RuntimeError('Archive exists; choose a new output name')
+    dmg = None if args.no_dmg else p5m_make_dmg(app, args.identity)
+    if args.notary_profile:
+        if args.identity == '-':
+            raise RuntimeError('Notarization needs a Developer ID identity, not the ad-hoc signature.')
+        p5m_notarize(dmg or app, app, args.notary_profile)
     run('ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, archive)
-    print(json.dumps({'app': str(app), 'archive': str(archive), 'minimum_macos': report['minimum_macos'], 'binaries': len(report['binaries']), 'signature': report['signature']}, indent=2))
+    print(json.dumps({'app': str(app), 'archive': str(archive), 'dmg': str(dmg) if dmg else None,
+                      'minimum_macos': report['minimum_macos'], 'binaries': len(report['binaries']),
+                      'signature': report['signature'] + (', notarized and stapled' if args.notary_profile else '')}, indent=2))
 
 
 if __name__ == '__main__':

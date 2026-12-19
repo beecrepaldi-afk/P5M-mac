@@ -551,8 +551,36 @@ Item {
         property string version
         property string url
         property bool pending: false
+        property bool busy: false
+        property real progress: 0
+        property bool installing: false
+        property string failure
         property Item restoreFocusItem
         title: qsTr("Update available")
+        closePolicy: busy ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        function startUpdate() {
+            failure = "";
+            busy = true;
+            progress = 0;
+            installing = false;
+            Chiaki.installUpdate();
+        }
+
+        Connections {
+            target: Chiaki
+            function onUpdateProgress(fraction, installing) {
+                updateDialog.progress = fraction;
+                updateDialog.installing = installing;
+            }
+            function onUpdateFailed(reason) {
+                updateDialog.busy = false;
+                if (reason === "")
+                    updateDialog.close(); // went to the release page
+                else
+                    updateDialog.failure = reason;
+            }
+        }
         parent: Overlay.overlay
         x: Math.round((root.width - width) / 2)
         y: Math.round((root.height - height) / 2)
@@ -575,12 +603,18 @@ Item {
 
             Label {
                 id: updateDialogLabel
-                text: qsTr("P5M %1 is available. You have %2.").arg(updateDialog.version).arg(Qt.application.version)
-                Keys.onReturnPressed: { Chiaki.openUpdate(updateDialog.url); updateDialog.close(); }
-                Keys.onEscapePressed: updateDialog.close()
+                text: updateDialog.failure !== "" ? qsTr("The update didn't install: %1").arg(updateDialog.failure)
+                    : updateDialog.installing ? qsTr("Installing P5M %1. It reopens by itself in a moment.").arg(updateDialog.version)
+                    : updateDialog.busy ? qsTr("Downloading P5M %1... %2%").arg(updateDialog.version).arg(Math.round(updateDialog.progress * 100))
+                    : qsTr("P5M %1 is available. You have %2.").arg(updateDialog.version).arg(Qt.application.version)
+                Layout.maximumWidth: 520
+                wrapMode: Text.WordWrap
+                horizontalAlignment: Text.AlignHCenter
+                Keys.onReturnPressed: { if (!updateDialog.busy) updateDialog.startUpdate(); }
+                Keys.onEscapePressed: { if (!updateDialog.busy) updateDialog.close(); }
                 // Triangle on the controller arrives as Key_Yes.
                 Keys.onPressed: (event) => {
-                    if (event.key === Qt.Key_Yes) {
+                    if (event.key === Qt.Key_Yes && !updateDialog.busy) {
                         Chiaki.skipUpdate(updateDialog.version);
                         updateDialog.close();
                         event.accepted = true;
@@ -588,16 +622,26 @@ Item {
                 }
             }
 
+            ProgressBar {
+                Layout.fillWidth: true
+                visible: updateDialog.busy
+                from: 0; to: 1
+                value: updateDialog.progress
+                indeterminate: updateDialog.installing
+            }
+
             RowLayout {
                 Layout.alignment: Qt.AlignCenter
                 spacing: 20
+                enabled: !updateDialog.busy
+                opacity: enabled ? 1 : 0.4
 
                 Button {
-                    text: qsTr("Download")
+                    text: updateDialog.failure !== "" ? qsTr("Try again") : qsTr("Update")
                     Material.background: Material.accent
                     flat: true
                     leftPadding: 50
-                    onClicked: { Chiaki.openUpdate(updateDialog.url); updateDialog.close(); }
+                    onClicked: updateDialog.startUpdate()
                     Material.roundedScale: Material.SmallScale
 
                     Image {

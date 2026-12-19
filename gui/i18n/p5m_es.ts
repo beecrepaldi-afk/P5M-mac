@@ -804,43 +804,63 @@ Motivo: %1</translation>
         <translation>OK</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="555"/>
+        <location filename="../src/qml/Main.qml" line="559"/>
         <source>Update available</source>
         <translation>Actualización disponible</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="578"/>
+        <location filename="../src/qml/Main.qml" line="606"/>
+        <source>The update didn&apos;t install: %1</source>
+        <translation>La actualización no se instaló: %1</translation>
+    </message>
+    <message>
+        <location filename="../src/qml/Main.qml" line="607"/>
+        <source>Installing P5M %1. It reopens by itself in a moment.</source>
+        <translation>Instalando P5M %1. Se volverá a abrir solo en un momento.</translation>
+    </message>
+    <message>
+        <location filename="../src/qml/Main.qml" line="608"/>
+        <source>Downloading P5M %1... %2%</source>
+        <translation>Descargando P5M %1... %2%</translation>
+    </message>
+    <message>
+        <location filename="../src/qml/Main.qml" line="609"/>
         <source>P5M %1 is available. You have %2.</source>
         <translation>P5M %1 está disponible. Tienes la %2.</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="596"/>
-        <source>Download</source>
-        <translation>Descargar</translation>
+        <location filename="../src/qml/Main.qml" line="640"/>
+        <source>Try again</source>
+        <translation>Reintentar</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="616"/>
+        <location filename="../src/qml/Main.qml" line="640"/>
+        <source>Update</source>
+        <translation>Actualizar</translation>
+    </message>
+    <message>
+        <location filename="../src/qml/Main.qml" line="660"/>
         <source>Later</source>
         <translation>Más tarde</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="636"/>
+        <location filename="../src/qml/Main.qml" line="680"/>
         <source>Skip this version</source>
         <translation>Omitir esta versión</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="725"/>
-        <location filename="../src/qml/Main.qml" line="727"/>
+        <location filename="../src/qml/Main.qml" line="769"/>
+        <location filename="../src/qml/Main.qml" line="771"/>
         <source>Registration Type</source>
         <translation>Tipo de registro</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="725"/>
+        <location filename="../src/qml/Main.qml" line="769"/>
         <source>Would you like to use automatic registration?</source>
         <translation>¿Quieres usar el registro automático?</translation>
     </message>
     <message>
-        <location filename="../src/qml/Main.qml" line="727"/>
+        <location filename="../src/qml/Main.qml" line="771"/>
         <source>Would you like to use automatic registration (must be main PS4 console registered to your PSN)?</source>
         <translation>¿Quieres usar el registro automático (debe ser la PS4 principal registrada en tu PSN)?</translation>
     </message>
@@ -2520,101 +2540,146 @@ Esto permite:
 <context>
     <name>QmlBackend</name>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="454"/>
-        <location filename="../src/qmlbackend.cpp" line="860"/>
+        <location filename="../src/qmlbackend.cpp" line="455"/>
+        <location filename="../src/qmlbackend.cpp" line="995"/>
         <source>Remote Play session</source>
         <translation>Sesión de Remote Play</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="509"/>
+        <location filename="../src/qmlbackend.cpp" line="510"/>
         <source>The diagnostic summary will be available when this session ends.</source>
         <translation>El resumen de diagnóstico estará disponible cuando termine esta sesión.</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="902"/>
+        <location filename="../src/qmlbackend.cpp" line="664"/>
+        <source>Couldn&apos;t make a temporary folder.</source>
+        <translation>No se pudo crear una carpeta temporal.</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="693"/>
+        <source>The download failed: %1</source>
+        <translation>La descarga falló: %1</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="695"/>
+        <source>The download doesn&apos;t match GitHub&apos;s checksum. Nothing was changed.</source>
+        <translation>La descarga no coincide con la suma de verificación de GitHub. No se cambió nada.</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="701"/>
+        <source>Couldn&apos;t unpack the update.</source>
+        <translation>No se pudo descomprimir la actualización.</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="704"/>
+        <source>The update has no app inside.</source>
+        <translation>La actualización no contiene la app.</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="709"/>
+        <source>The update&apos;s signature doesn&apos;t verify. Nothing was changed.</source>
+        <translation>La firma de la actualización no es válida. No se cambió nada.</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="712"/>
+        <source>The update isn&apos;t P5M. Nothing was changed.</source>
+        <translation>La actualización no es P5M. No se cambió nada.</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="720"/>
+        <source>Couldn&apos;t prepare the update.</source>
+        <translation>No se pudo preparar la actualización.</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="744"/>
+        <source>Couldn&apos;t start the update.</source>
+        <translation>No se pudo iniciar la actualización.</translation>
+    </message>
+    <message>
+        <location filename="../src/qmlbackend.cpp" line="1037"/>
         <source>PS4 Console Unregistered</source>
         <translation>Consola PS4 sin registrar</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="902"/>
+        <location filename="../src/qmlbackend.cpp" line="1037"/>
         <source>Can&apos;t proceed...please register your PS4 console locally</source>
         <translation>No se puede continuar... registra tu consola PS4 de forma local</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1121"/>
-        <location filename="../src/qmlbackend.cpp" line="1294"/>
+        <location filename="../src/qmlbackend.cpp" line="1256"/>
+        <location filename="../src/qmlbackend.cpp" line="1429"/>
         <source>Stream failed</source>
         <translation>Falló la transmisión</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1121"/>
+        <location filename="../src/qmlbackend.cpp" line="1256"/>
         <source>Failed to start Stream Session: %1</source>
         <translation>No se pudo iniciar la sesión de transmisión: %1</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1294"/>
+        <location filename="../src/qmlbackend.cpp" line="1429"/>
         <source>Failed to initialize Stream Session: %1</source>
         <translation>No se pudo inicializar la sesión de transmisión: %1</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1370"/>
+        <location filename="../src/qmlbackend.cpp" line="1505"/>
         <source>Chiaki Session has quit</source>
         <translation>La sesión de Chiaki terminó</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1372"/>
+        <location filename="../src/qmlbackend.cpp" line="1507"/>
         <source>Reason</source>
         <translation>Motivo</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1373"/>
+        <location filename="../src/qmlbackend.cpp" line="1508"/>
         <source>Session has quit</source>
         <translation>La sesión terminó</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1617"/>
+        <location filename="../src/qmlbackend.cpp" line="1752"/>
         <source>Invalid Account-ID</source>
         <translation>ID de cuenta no válido</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1617"/>
+        <location filename="../src/qmlbackend.cpp" line="1752"/>
         <source>The PSN Account-ID must be exactly %1 bytes encoded as base64.</source>
         <translation>El ID de cuenta de PSN debe ser exactamente de %1 bytes codificados en base64.</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1705"/>
+        <location filename="../src/qmlbackend.cpp" line="1840"/>
         <source>PS4 Console Not Main</source>
         <translation>La consola PS4 no es la principal</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1705"/>
+        <location filename="../src/qmlbackend.cpp" line="1840"/>
         <source>Can&apos;t proceed...%1 is not your main PS4 console in PSN</source>
         <translation>No se puede continuar... %1 no es tu consola PS4 principal en PSN</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1757"/>
+        <location filename="../src/qmlbackend.cpp" line="1892"/>
         <source>Local explanation in progress</source>
         <translation>Explicación local en curso</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="1757"/>
+        <location filename="../src/qmlbackend.cpp" line="1892"/>
         <source>Wait for the local explanation to finish before starting another session.</source>
         <translation>Espera a que termine la explicación local antes de iniciar otra sesión.</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="2072"/>
+        <location filename="../src/qmlbackend.cpp" line="2207"/>
         <source>Wakeup failed</source>
         <translation>Falló el despertar</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="2072"/>
+        <location filename="../src/qmlbackend.cpp" line="2207"/>
         <source>Failed to send Wakeup packet:
 %1</source>
         <translation>No se pudo enviar el paquete de despertar:
 %1</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="2918"/>
+        <location filename="../src/qmlbackend.cpp" line="3053"/>
         <source>Duration: %1 min
 Lost frames: %2
 Final bitrate sample: %3 Mbps
@@ -2625,23 +2690,23 @@ Fotogramas perdidos: %2
 Última muestra de pérdida de paquetes: %4%</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="3063"/>
+        <location filename="../src/qmlbackend.cpp" line="3198"/>
         <source>Local Apple Intelligence is available on supported Macs only.</source>
         <translation>Apple Intelligence local solo está disponible en Macs compatibles.</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="3074"/>
+        <location filename="../src/qmlbackend.cpp" line="3209"/>
         <source>Preparing a local explanation...</source>
         <translation>Preparando una explicación local...</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="3171"/>
-        <location filename="../src/qmlbackend.cpp" line="3195"/>
+        <location filename="../src/qmlbackend.cpp" line="3306"/>
+        <location filename="../src/qmlbackend.cpp" line="3330"/>
         <source>Could not create the report.</source>
         <translation>No se pudo crear el informe.</translation>
     </message>
     <message>
-        <location filename="../src/qmlbackend.cpp" line="3208"/>
+        <location filename="../src/qmlbackend.cpp" line="3343"/>
         <source>The report %1 is on your Desktop. Your browser opened a new issue: describe what happened and drag the file onto it.
 
 The diary inside has addresses, accounts and keys removed. You need a free GitHub account to send it.</source>

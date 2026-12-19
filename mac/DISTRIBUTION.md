@@ -7,7 +7,9 @@ python3 mac/package.py
 ```
 
 The script preserves `build-mac/gui/chiaki.app` and creates a separate
-`dist/P5M.app` and `dist/P5M.zip`. It refuses to overwrite an existing
+`dist/P5M.app`, `dist/P5M.zip` and `dist/P5M.dmg`. The DMG opens a window with
+`P5M.app` on the left and an Applications link on the right, to drag across
+(`p5m_make_dmg`; `--no-dmg` skips it). It refuses to overwrite an existing
 output. Choose `--output /path/P5M-next.app` for another iteration.
 
 Qt Quick imports, plugins, QtWebEngine helpers/resources, and the recursive
@@ -43,23 +45,28 @@ bundle integrity locally but is not Developer ID signing and is not Apple
 notarization. Gatekeeper will not treat it as a notarized Internet download.
 Do not describe this build as notarized in a public release.
 
-For Developer ID, use an identity already installed in Keychain and an
-explicitly reviewed entitlements file suitable for QtWebEngine JIT:
+For Developer ID, use an identity already installed in Keychain and the
+reviewed `mac/entitlements.plist` (QtWebEngine JIT and unsigned executable
+memory for PSN sign-in, audio input for the PS5 microphone):
 
 ```sh
-python3 mac/package.py --output dist/P5M-release.app \
-  --identity 'Developer ID Application: YOUR INSTALLED IDENTITY' \
-  --entitlements /path/to/reviewed-entitlements.plist
+python3 mac/package.py --output dist/P5M-<version>.app \
+  --identity 'Developer ID Application: YOUR NAME (TEAMID)' \
+  --entitlements mac/entitlements.plist \
+  --notary-profile p5m-notary
 ```
 
+`--notary-profile` sends the signed DMG to Apple's notary service, waits,
+staples the ticket to the DMG and the app, checks them with `spctl`, and
+makes the ZIP afterwards so it carries the ticket too (`p5m_notarize`).
+Create the profile once, on the build Mac, with
+`xcrun notarytool store-credentials p5m-notary --apple-id <your Apple ID>
+--team-id <TEAMID>`: it asks for an app-specific password from
+account.apple.com and keeps it in the Keychain.
+
 The script signs code from the inside out, enables hardened runtime for
-Developer ID, and verifies the complete bundle. It does not create
-credentials, modify the Keychain, upload a build, or invoke notarization.
-Once Apple Developer enrollment and an existing notarytool Keychain profile
-are configured locally, submit the generated ZIP with `xcrun notarytool
-submit --keychain-profile PROFILE --wait`, then staple the approved app
-with `xcrun stapler staple` and verify using `spctl --assess --type execute`.
-Recreate the ZIP with `ditto` after stapling. Never put passwords or account
+Developer ID, and verifies the complete bundle. It never creates
+credentials or edits the Keychain. Never put passwords or account
 secrets in chat, scripts, repository files, or release logs.
 
 ## Release checklist
