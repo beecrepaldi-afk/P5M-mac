@@ -2,6 +2,8 @@
 
 P5M is an Apple Silicon Remote Play app based on chiaki-ng. It adds a Metal renderer, controller navigation, HDR interface fixes and macOS Shortcuts integrations.
 
+**简体中文：** 通过 P5M，你可以在搭载 Apple 芯片的 Mac 上远程游玩 PS5 游戏。P5M 支持 HDR 显示、手柄操控和简体中文界面。需要 macOS 27。
+
 ## Install
 
 Requires macOS 27 on a Mac with Apple silicon.
